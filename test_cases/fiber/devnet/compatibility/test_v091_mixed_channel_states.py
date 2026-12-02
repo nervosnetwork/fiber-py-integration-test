@@ -836,9 +836,12 @@ class TestV091MixedChannelStates(FiberTest):
                 timeout=90,
                 env=command_env,
             )
+            # Fiber #1812 / v0.11.0-rc2 no longer prints the channel id on the
+            # normal archive --yes path; that id remains on --dry-run only.
+            archived_output = archived.stdout + archived.stderr
             assert (
                 archived.returncode == 0
-                and channel_hex in (archived.stdout + archived.stderr).lower()
+                and "Removed selected active V1 records" in archived_output
             ), (label, archived.returncode, archived.stdout, archived.stderr)
         print("仅归档首次诊断中的原 V1 ID:", blocking_ids)
 
