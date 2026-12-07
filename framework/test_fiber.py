@@ -78,6 +78,11 @@ class FiberConfigPath(Enum):
         "download/fiber/current/fnn",
     )
 
+    SYNC_STATE_MAINNET = (
+        "/source/template/fiber/mainnet_config_3.yml.j2",
+        f"download/fiber/{os.environ.get('FIBER_SYNC_STATE_MAINNET_VERSION', '0.10.1')}/fnn",
+    )
+
     V070_DEV = (
         "/source/fiber/dev_config_3.yml.j2",
         "download/fiber/0.7.0/fnn",
