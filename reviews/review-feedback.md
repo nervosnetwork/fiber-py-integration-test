@@ -56,3 +56,4 @@
 - model: unavailable | cases: H32V2-21 H32V2-22 H32V2-23 H32V2-26 H32V2-27 | feedback: 测试主要是测试CURRENT_DEV，不相关的用例可以删除了 合约目前已经升级完毕，之前测试合约升级的用例 可以删除了 最新合约是兼容v0.9.1 的，所以可以不考虑合约升级对0.9.1的影响，0.9.1 应该是能在最新合约上完美运行才对
 - model: unavailable | cases: V2UP-18～22 PR1705-01 PR1705-02 MPP1705-10 H32V2-05 H32V2-11 H32V2-28 H32V2-29 H32V2-32 PR1728-01 PR1728-02 | feedback: 我们所有的用例测试的目的都是测试CURRENT_DEV, 目前要升级到CURRENT_DEV 需要先升级到0.10.1 之后才能升级，所以这些用例需要调整
 - model: unavailable | cases: V2UP-18～22 H32V2-05 H32V2-11 H32V2-28 H32V2-29 H32V2-32 PR1728-01 PR1728-02 | feedback: 6个v0.8.1用例改为v0.10.1建V2直升CURRENT_DEV，2个v0.7.0入口合并为1条v0.9.1->v0.10.1结清->CURRENT_DEV新开V2并移除重复test_data.py::test_old_fiber；混合路由保留CURRENT_DEV--V2-->v0.10.1--Legacy-->v0.10.1；H32V2-05走v0.9.1->v0.10.1结清->CURRENT_DEV归档与新开V2；H32V2-11与PR1728-01/02改为v0.10.1建V2->升CURRENT_DEV后验证撤销惩罚和并发结算余额
+- model: unavailable | cases: GRAPH-SYNC-01 GRAPH-SYNC-02 GRAPH-SYNC-03 | feedback: 似乎这个模块本来就有用例 你为什么不去改造 而是新写一份 这样会造成用例重复吧 你看看怎么整合好一点
