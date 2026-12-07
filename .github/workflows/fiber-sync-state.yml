@@ -1,5 +1,5 @@
 # Daily mainnet + testnet graph sync measurement.
-# Mirrors fiber-testnet.yml setup; posts a readable sync summary to Discord.
+# Measures mainnet with stable Fiber and testnet with the release candidate.
 
 name: fiber sync state
 
@@ -10,14 +10,19 @@ on:
   workflow_dispatch:
     inputs:
       GitUrl:
-        description: "fiber -git url"
+        description: "Fiber source URL for a custom testnet build"
         default: "https://github.com/nervosnetwork/fiber.git"
       GitBranch:
-        description: "fiber -git branch or tag"
-        default: "v0.10.1"
+        description: "Fiber branch or tag for a custom testnet build"
+        default: "v0.11.0-rc2"
       BuildFIBER:
-        description: "build fiber"
-        default: "false"
+        description: "Build the testnet binary from the selected source"
+        type: boolean
+        default: false
+      NotifyDiscord:
+        description: "Notify Discord for this manual run"
+        type: boolean
+        default: true
       SampleSeconds:
         description: "poll interval seconds (FIBER_SYNC_STATE_SAMPLE_SECONDS)"
         default: "5"
@@ -34,6 +39,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-22.04
+    env:
+      FIBER_SYNC_STATE_MAINNET_VERSION: "0.10.1"
     # setup + up to 2h sync observation
     timeout-minutes: 180
     outputs:
@@ -41,22 +48,12 @@ jobs:
       discord_body: ${{ steps.capture.outputs.discord_body }}
 
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v5
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v3
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-
-      - name: Print Input Values
-        run: |
-          echo "**Input Values:**"
-          echo "  GitUrl: ${{ github.event.inputs.GitUrl }}"
-          echo "  GitBranch: ${{ github.event.inputs.GitBranch }}"
-          echo "  BuildFIBER: ${{ github.event.inputs.BuildFIBER }}"
-          echo "  SampleSeconds: ${{ github.event.inputs.SampleSeconds }}"
-          echo "  StableSeconds: ${{ github.event.inputs.StableSeconds }}"
-          echo "  MaxSeconds: ${{ github.event.inputs.MaxSeconds }}"
 
       - name: Install Python dependencies
         run: |
@@ -64,11 +61,20 @@ jobs:
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
 
       - name: Prepare fiber binaries
-        run: make prepare_develop_testnet
         env:
-          GitUrl: "${{ github.event.inputs.GitUrl }}"
-          GitBranch: "${{ github.event.inputs.GitBranch }}"
-          BuildFIBER: "${{ github.event.inputs.BuildFIBER }}"
+          GitUrl: ${{ inputs.GitUrl || 'https://github.com/nervosnetwork/fiber.git' }}
+          GitBranch: ${{ inputs.GitBranch || 'v0.11.0-rc2' }}
+          BuildFIBER: ${{ inputs.BuildFIBER || 'false' }}
+        run: |
+          set -euo pipefail
+          python3 -m download_fiber --version "$FIBER_SYNC_STATE_MAINNET_VERSION" --version 0.11.0-rc2
+          if [ "$BuildFIBER" = "true" ]; then
+            bash develop_fiber.sh
+          fi
+          printf 'Mainnet: '
+          "./download/fiber/$FIBER_SYNC_STATE_MAINNET_VERSION/fnn" --version
+          printf 'Testnet: '
+          ./download/fiber/current/fnn --version
 
       - name: Run sync state tests
         id: run_tests
@@ -119,7 +125,7 @@ jobs:
         if: always()
         env:
           JOB_STATUS: ${{ job.status }}
-          FIBER_BRANCH: ${{ github.event.inputs.GitBranch || 'v0.10.1' }}
+          FIBER_BRANCH: ${{ github.event.inputs.GitBranch || format('v{0}', env.FIBER_SYNC_STATE_MAINNET_VERSION) }}
           ACTOR: ${{ github.actor }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -146,8 +152,10 @@ jobs:
           DISCORD_BODY=$(RESULTS="$RESULTS" JOB_STATUS="$JOB_STATUS" \
             FIBER_BRANCH="$FIBER_BRANCH" ACTOR="$ACTOR" RUN_URL="$RUN_URL" \
             python3 <<'PY'
+          import json
           import os
           import re
+          from pathlib import Path
 
           results = os.environ.get("RESULTS", "").strip()
           job_status = os.environ.get("JOB_STATUS", "unknown")
@@ -155,9 +163,43 @@ jobs:
           actor = os.environ.get("ACTOR", "")
           run_url = os.environ.get("RUN_URL", "")
 
+          try:
+              diagnostics = json.loads(
+                  Path("report/sync_state_diagnostics.json").read_text(encoding="utf-8")
+              )
+          except (OSError, ValueError):
+              diagnostics = {}
+
+          def reported_version(network):
+              version = diagnostics.get(network, {}).get("node_version")
+              if not version or version == "unknown":
+                  return None
+              return version if version.startswith("v") else f"v{version}"
+
+          mainnet_version = reported_version("main_net")
+          testnet_version = reported_version("test_net")
+          if mainnet_version and mainnet_version == testnet_version:
+              fiber_branch = mainnet_version
+          elif mainnet_version or testnet_version:
+              fiber_branch = (
+                  f"Mainnet {mainnet_version or '不可用'} / "
+                  f"Testnet {testnet_version or '不可用'}"
+              )
+
           reason_map = {
               "graph_stable": ("已稳定", "counts unchanged for the stable window"),
               "max_duration_reached": ("超时截断", "hit max duration"),
+          }
+          readiness_reasons = {
+              "initial_graph_sync_completed": ("初始图同步已完成", "initial graph sync observed"),
+              "graph_sync_disabled": ("图同步已关闭", "graph sync disabled"),
+              "graph_sync_status_unavailable": ("图同步状态不可用", "no reported graph sync status"),
+              "invalid_graph_sync_status": ("图同步状态值无效", "invalid reported graph sync status"),
+          }
+          reason_map.update(readiness_reasons)
+          completion_labels = {
+              "graph_stable": "图计数稳定耗时",
+              "initial_graph_sync_completed": "首次观测到同步完成耗时",
           }
           net_map = {
               "main_net": ("🟢 Mainnet", "主网"),
@@ -197,19 +239,45 @@ jobs:
               m = pattern.search(line.strip())
               if not m:
                   continue
-              title, subtitle = net_map.get(m.group("net"), (m.group("net"), ""))
+              network = m.group("net")
+              title, subtitle = net_map.get(network, (network, ""))
               reason = m.group("reason")
               reason_zh, reason_en = reason_map.get(reason, (reason, reason))
+              status_icon = "✅" if reason in completion_labels else "⚠️"
+              elapsed_label = completion_labels.get(reason, "观测耗时")
               elapsed = fmt_duration(m.group("elapsed"))
+              channels = m.group("channels")
+              nodes = m.group("nodes")
+              peers = m.group("peers")
+              summary = diagnostics.get(network, {})
+              readiness = reason in readiness_reasons or (
+                  reason == "max_duration_reached"
+                  and summary.get("last_change_elapsed_seconds") == 0
+                  and summary.get("stable_for_seconds") == 0
+              )
+              if readiness:
+                  if summary.get("samples") == []:
+                      channels = nodes = "不可用"
+                  peer_stats = summary.get("rpc_stats", {}).get("list_peers")
+                  if peer_stats and peer_stats["calls"] == peer_stats["errors"]:
+                      peers = "不可用"
               detail = detail_pattern.search(line)
               diagnostic_lines = []
               if detail:
+                  growth_line = "🧩 增长统计 **未采样**（仅采最终快照）"
+                  if not readiness:
+                      changes = detail.group("changes")
+                      last_change = (
+                          fmt_duration(detail.group("last_change"))
+                          if changes != "0"
+                          else "无"
+                      )
+                      growth_line = (
+                          f"🧩 最后变化 **{last_change}** · 图变化 **{changes}** 次"
+                          f" · peer 变化 **{detail.group('peer_changes')}** 次"
+                      )
                   diagnostic_lines = [
-                      "🧩 最后增长 **{}** · 图变化 **{}** 次 · peer 变化 **{}** 次".format(
-                          fmt_duration(detail.group("last_change")),
-                          detail.group("changes"),
-                          detail.group("peer_changes"),
-                      ),
+                      growth_line,
                       "🩺 RPC max **{}s** · failures **{}** · `{}`".format(
                           detail.group("rpc_max"),
                           detail.group("rpc_failures"),
@@ -220,11 +288,11 @@ jobs:
                   "\n".join(
                       [
                           f"**{title}** · {subtitle}",
-                          f"⏱ 耗时 **{elapsed}**  (`{m.group('elapsed')}s`)",
-                          f"📡 graph_channels **{m.group('channels')}**",
-                          f"🧭 graph_nodes **{m.group('nodes')}**",
-                          f"🔗 list_peers **{m.group('peers')}**",
-                          f"✅ 状态 **{reason_zh}**  ({reason_en})",
+                          f"⏱ {elapsed_label} **{elapsed}**  (`{m.group('elapsed')}s`)",
+                          f"📡 graph_channels **{channels}**",
+                          f"🧭 graph_nodes **{nodes}**",
+                          f"🔗 list_peers **{peers}**",
+                          f"{status_icon} 状态 **{reason_zh}**  ({reason_en})",
                       ] + diagnostic_lines
                   )
               )
@@ -261,7 +329,7 @@ jobs:
 
       - name: Publish reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: fiber-sync-state-${{ runner.os }}-${{ github.run_id }}
           path: |
@@ -272,7 +340,11 @@ jobs:
   notify-discord:
     runs-on: ubuntu-22.04
     needs: build
-    if: always()
+    if: >-
+      always() &&
+      github.repository == 'nervosnetwork/fiber-py-integration-test' &&
+      (github.event_name == 'schedule' ||
+       (github.event_name == 'workflow_dispatch' && inputs.NotifyDiscord))
     steps:
       - name: Notify Discord on success
         if: needs.build.result == 'success'
