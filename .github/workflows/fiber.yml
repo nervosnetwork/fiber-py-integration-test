@@ -91,10 +91,12 @@ jobs:
 
       - name: Tar backup
         run: |
+          git -C fiber archive --format=tar.gz --prefix=fiber/ HEAD > watchtower-fiber-source.tar.gz
           rm -rf fiber
           tar -czf prepare-backup.tar.gz \
             download \
-            source/ckb-cli
+            source/ckb-cli \
+            watchtower-fiber-source.tar.gz
       - name: Backup data
         uses: actions/upload-artifact@v4
         with:
@@ -374,6 +376,7 @@ jobs:
       - name: Extract tarball and restore permissions
         run: |
           tar -xzf prepare-backup.tar.gz
+          tar -xzf watchtower-fiber-source.tar.gz
 
       - name: Run fiber_test_demo
         run: make fiber_test_demo FIBER_TEST_DEMO="test_cases/fiber/devnet/watch_tower"
