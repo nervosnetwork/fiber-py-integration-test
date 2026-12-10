@@ -1,11 +1,9 @@
-"""
-download.py
+"""Download portable Fiber releases and put the final version in current."""
 
-This module downloads files from specified URLs and saves them locally.
-"""
-
+import argparse
 import os
 import platform
+import re
 import tarfile
 import zipfile
 import requests
@@ -20,7 +18,10 @@ versions = [
     "0.8.1",
     "0.9.0",
     "0.9.1",
+    "0.10.0",  # Last operator binary for the legacy store in the upgrade tests.
     "0.10.1",
+    "0.11.0-rc1",
+    "0.11.0-rc2",
 ]
 
 DOWNLOAD_DIR = "download/fiber"
@@ -128,10 +129,26 @@ def download_ckb(ckb_version, last_one=False):
         extract_file(filename, current_download_path)
 
 
-for i in range(len(versions)):
-    current = i == len(versions) - 1
-    download_ckb(versions[i], current)
+def parse_release_version(version):
+    if version in versions or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        return version
+    raise argparse.ArgumentTypeError(
+        f"Expected a stable version or a known RC: {version}"
+    )
 
-# for version in versions:
-#
-#     download_ckb(version)
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--version",
+        action="append",
+        type=parse_release_version,
+        help="Download a stable release or a known RC (repeatable). Defaults to the release matrix.",
+    )
+    selected_versions = parser.parse_args().version or versions
+    for index, version in enumerate(selected_versions, start=1):
+        download_ckb(version, last_one=index == len(selected_versions))
+
+
+if __name__ == "__main__":
+    main()

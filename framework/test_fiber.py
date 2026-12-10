@@ -1,6 +1,9 @@
 import fcntl
+from pathlib import Path
 import shutil
 import socket
+import subprocess
+import tempfile
 from enum import Enum
 import time
 import framework.helper.ckb_cli
@@ -28,8 +31,8 @@ def wait_for_port(port, timeout=30, open=True):
         TimeoutError: If the port does not reach the expected state within timeout.
     """
     port = int(port)
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.settimeout(1)
             result = s.connect_ex(("127.0.0.1", port))
@@ -75,6 +78,11 @@ class FiberConfigPath(Enum):
         "download/fiber/current/fnn",
     )
 
+    SYNC_STATE_MAINNET = (
+        "/source/template/fiber/mainnet_config_3.yml.j2",
+        f"download/fiber/{os.environ.get('FIBER_SYNC_STATE_MAINNET_VERSION', '0.10.1')}/fnn",
+    )
+
     V070_DEV = (
         "/source/fiber/dev_config_3.yml.j2",
         "download/fiber/0.7.0/fnn",
@@ -83,6 +91,16 @@ class FiberConfigPath(Enum):
     V091_DEV = (
         "/source/fiber/dev_config_3.yml.j2",
         "download/fiber/0.9.1/fnn",
+    )
+
+    V0100_DEV = (
+        "/source/fiber/dev_config_3.yml.j2",
+        "download/fiber/0.10.0/fnn",
+    )
+
+    V0101_DEV = (
+        "/source/fiber/dev_config_3.yml.j2",
+        "download/fiber/0.10.1/fnn",
     )
 
     # Pre-PR-1628 build (2026-08-06, e6cb7ac). Used by the MuSig2 nonce-reuse
@@ -149,6 +167,7 @@ class Fiber:
         # Extra environment variables for this node only (e.g. test-only
         # counterparty switches); applied by start().
         self.extra_env = {}
+        self._coverage_child = None
         self.tmp_path = f"{get_tmp_path()}/{tmp_path}"
         self.fiber_config_path = f"{self.tmp_path}/config.yml"
         self.client = FiberRPCClient(f"http://{config['rpc_listening_addr']}")
@@ -230,6 +249,36 @@ class Fiber:
             f"echo YES | RUST_LOG=info,fnn=debug {get_project_root()}/{self.fiber_config_enum.fiber_bin_path}-migrate -d {self.tmp_path}/fiber"
         )
 
+    def spawn_fnn(self, command, env, **streams):
+        """Start this node and track exactly this child when coverage is enabled."""
+        # Only the release fnn in local devnet/CCH is substituted. Historical, debug,
+        # mock and public-network binaries keep their original identities.
+        run = os.environ.get("FIBER_COVERAGE_RUN")
+        profile_dir = None
+        if run and self.fiber_config_enum in (
+            FiberConfigPath.CURRENT_DEV,
+            FiberConfigPath.CURRENT_CCH,
+        ):
+            root = Path(run).resolve(strict=True)
+            profile_dir = Path(tempfile.mkdtemp(prefix="fnn-", dir=root / "raw"))
+            (profile_dir / "started-by").write_text(
+                env.get("PYTEST_CURRENT_TEST", "manual") + "\n"
+            )
+            command[0] = str(root / "fnn")
+            env["LLVM_PROFILE_FILE"] = str(profile_dir / "fnn.pending")
+        elif run:
+            omitted = Path(run) / "excluded"
+            omitted.mkdir(exist_ok=True)
+            name = (
+                self.fiber_config_enum.name
+                if isinstance(self.fiber_config_enum, FiberConfigPath)
+                else "custom"
+            )
+            (omitted / name).touch()
+        process = subprocess.Popen(command, env=env, **streams)
+        self._coverage_child = (process, profile_dir) if profile_dir else None
+        return process
+
     def start(
         self,
         password="password0",
@@ -237,29 +286,66 @@ class Fiber:
         rpc_biscuit_public_key=None,
         timeout=300,
     ):
-        # env_map = dict(os.environ)  # Make a copy of the current environment
-        # if node:,
-        #     contract_map = self.get_contract_env_map(node)
-        #     env_map.update(contract_map)
-        # for key in env_map:
-        #     print(f"{key}={env_map[key]}")
-        rpc_biscuit_public_key_option = ""
-        if rpc_biscuit_public_key != None:
-            rpc_biscuit_public_key_option = (
-                f" --rpc-biscuit-public-key {rpc_biscuit_public_key}"
-            )
-        extra_env = "".join(
-            f"{key}='{value}' " for key, value in getattr(self, "extra_env", {}).items()
-        )
-        run_command(
-            f" {extra_env}FIBER_SECRET_KEY_PASSWORD='{password}' RUST_LOG=info,fnn={fnn_log_level} {get_project_root()}/{self.fiber_config_enum.fiber_bin_path} -c {self.tmp_path}/config.yml -d {self.tmp_path} {rpc_biscuit_public_key_option}  >> {self.tmp_path}/node.log 2>&1 &"
-            # env=env_map,
-        )
-        # wait rpc port open
-        wait_for_port(self.rpc_port, timeout, open=True)
+        # Always exec fnn directly. A shell start can drop DYLD_* under macOS
+        # SIP, and the default path must not inject FAKETIME/LD_PRELOAD.
+        extra_env = getattr(self, "extra_env", {}) or {}
+        env = {
+            **os.environ,
+            **extra_env,
+            "FIBER_SECRET_KEY_PASSWORD": password,
+            "RUST_LOG": f"info,fnn={fnn_log_level}",
+        }
+        command = [
+            f"{get_project_root()}/{self.fiber_config_enum.fiber_bin_path}",
+            "-c",
+            f"{self.tmp_path}/config.yml",
+            "-d",
+            self.tmp_path,
+        ]
+        if rpc_biscuit_public_key is not None:
+            command.extend(["--rpc-biscuit-public-key", rpc_biscuit_public_key])
+        with open(f"{self.tmp_path}/node.log", "a") as log:
+            process = self.spawn_fnn(command, env, stdout=log, stderr=subprocess.STDOUT)
+        self.pid = process.pid
+        # wait rpc port open (real monotonic timeout, not business time)
+        try:
+            wait_for_port(self.rpc_port, timeout, open=True)
+        except TimeoutError:
+            if self._coverage_child:
+                self.stop()
+            raise
         print("start fiber client ")
 
+    def _stop_coverage_child(self, *, force):
+        process, directory = self._coverage_child
+        if process.poll() is None:
+            if force:
+                process.kill()
+            else:
+                process.terminate()
+        try:
+            code = process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            code = process.wait(timeout=10)
+        # The handle remains usable after stop: a second teardown must not
+        # send a signal to a different process that has since reused the port.
+        pending = directory / "fnn.pending"
+        if code == 0 and pending.is_file() and pending.stat().st_size:
+            pending.rename(directory / "fnn.profraw")
+        (directory / "exit-code").write_text(f"{code}\n")
+
+    def stop_after_test(self):
+        """Routine teardown only. Explicit crash simulations still use force_stop."""
+        if self._coverage_child:
+            self.stop()
+        else:
+            self.force_stop()
+
     def stop(self):
+        if self._coverage_child:
+            self._stop_coverage_child(force=False)
+            return
         run_command(
             "kill $(lsof -i:" + self.rpc_port + " | grep LISTEN | awk '{print $2}')",
             False,
@@ -274,8 +360,8 @@ class Fiber:
         with "Resource temporarily unavailable". Poll the lock until it is
         actually released so subsequent start() is safe."""
         lock_path = f"{self.tmp_path}/fiber/store/LOCK"
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             try:
                 fd = open(lock_path, "r+")
             except FileNotFoundError:
@@ -291,6 +377,9 @@ class Fiber:
         raise TimeoutError(f"RocksDB LOCK still held at {lock_path} after {timeout}s")
 
     def force_stop(self):
+        if self._coverage_child:
+            self._stop_coverage_child(force=True)
+            return
         # run_command(f"kill -9 $(lsof -t -i:{self.rpc_port} | head -1)", False)
         run_command(
             "kill -9 $(lsof -i:" + self.rpc_port + " | grep LISTEN | awk '{print $2}')",

@@ -1,8 +1,25 @@
 import os
+import re
 import time
 from datetime import datetime, timezone
 
 GRAPH_LIMIT = "0xffff"
+
+
+def supports_initial_graph_sync(fnn_version_output: str) -> bool:
+    """Check whether the FNN binary is at least the final 0.11.0 release."""
+    version = re.search(
+        r"\bFiber v([0-9]+)\.([0-9]+)\.([0-9]+)"
+        r"(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?=\s|$)",
+        fnn_version_output,
+    )
+    if version is None:
+        raise ValueError(
+            f"Cannot read FNN version from --version: {fnn_version_output!r}"
+        )
+    release = tuple(map(int, version.group(1, 2, 3)))
+    minimum = (0, 11, 0)
+    return release > minimum or (release == minimum and version.group(4) is None)
 
 
 def read_positive_int_env(name, default):
@@ -107,7 +124,7 @@ def _utc_timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
-def _timed_rpc(method_name, call):
+def _timed_rpc(call):
     started = time.monotonic()
     try:
         return call(), round(time.monotonic() - started, 3), None
@@ -115,28 +132,48 @@ def _timed_rpc(method_name, call):
         return None, round(time.monotonic() - started, 3), str(exc)
 
 
-def _query_sync_snapshot(client):
+def _query_sync_snapshot(client, include_node_info=True):
     """Query each diagnostic RPC independently so one failure stays visible."""
     calls = (
         ("graph_channels", lambda: client.graph_channels({"limit": GRAPH_LIMIT})),
         ("graph_nodes", lambda: client.graph_nodes({"limit": GRAPH_LIMIT})),
         ("list_peers", client.list_peers),
-        ("node_info", client.node_info),
     )
+    if include_node_info:
+        calls += (("node_info", client.node_info),)
     results = {}
     rpc_seconds = {}
     errors = {}
     for method_name, call in calls:
-        result, duration, error = _timed_rpc(method_name, call)
+        result, duration, error = _timed_rpc(call)
         results[method_name] = result
         rpc_seconds[method_name] = duration
         if error is not None:
             errors[method_name] = error
 
+    if not include_node_info:
+        for method, field in (
+            ("graph_channels", "channels"),
+            ("graph_nodes", "nodes"),
+            ("list_peers", "peers"),
+        ):
+            if method in errors:
+                continue
+            result = results[method]
+            records = result.get(field) if isinstance(result, dict) else None
+            if not isinstance(records, list):
+                errors[method] = f"expected RPC result with a {field} list"
+                results[method] = None
+            elif method == "list_peers" and any(
+                not isinstance(peer, dict) for peer in records
+            ):
+                errors[method] = "expected peer objects in list_peers RPC result"
+                results[method] = None
+
     channels_result = results["graph_channels"] or {}
     nodes_result = results["graph_nodes"] or {}
     peers_result = results["list_peers"] or {}
-    node_info = results["node_info"] or {}
+    node_info = results.get("node_info") or {}
     peers = peers_result.get("peers", [])
     peer_keys = sorted(
         str(peer.get("pubkey") or peer.get("peer_id") or peer.get("address") or "?")
@@ -163,14 +200,74 @@ def _new_rpc_stats():
     }
 
 
-def _update_rpc_stats(state, snapshot):
-    for method_name, duration in snapshot["rpc_seconds"].items():
+def _record_rpc_results(state, elapsed, rpc_seconds, errors):
+    for method_name, duration in rpc_seconds.items():
         stats = state["rpc_stats"][method_name]
         stats["calls"] += 1
         stats["total_seconds"] += duration
         stats["max_seconds"] = max(stats["max_seconds"], duration)
-        if method_name in snapshot["errors"]:
+        if method_name in errors:
             stats["errors"] += 1
+    if errors:
+        state["query_failures"].append(
+            {
+                "elapsed_seconds": round(elapsed, 3),
+                "utc": _utc_timestamp(),
+                "errors": errors,
+            }
+        )
+        print(
+            "[{}] QUERY_ERROR elapsed={:.2f}s methods={} rpc={} errors={}".format(
+                state["label"],
+                elapsed,
+                ",".join(errors),
+                _format_rpc_seconds(rpc_seconds),
+                ";".join(
+                    "{}:{}".format(name, _compact_error(error))
+                    for name, error in errors.items()
+                ),
+            )
+        )
+
+
+def _poll_initial_graph_sync(state, sample_started):
+    if sample_started >= state["deadline"]:
+        return "max_duration_reached"
+
+    node_info, duration, error = _timed_rpc(state["client"].node_info)
+    observed_at = time.monotonic()
+    elapsed = observed_at - state["started_at"]
+    if error is None and not isinstance(node_info, dict):
+        error = "expected node_info RPC result object"
+    _record_rpc_results(
+        state,
+        elapsed,
+        {"node_info": duration},
+        {"node_info": error} if error is not None else {},
+    )
+    if observed_at > state["deadline"]:
+        return "max_duration_reached"
+    if error is not None:
+        return None
+
+    state["node_version"] = node_info.get("version", state["node_version"])
+    state["node_commit_hash"] = node_info.get("commit_hash", state["node_commit_hash"])
+    state["last_network_sync_status"] = node_info.get("network_sync_status", "unknown")
+    state["final_synced_to_graph"] = None
+    if "synced_to_graph" not in node_info:
+        return "graph_sync_status_unavailable"
+
+    synced = node_info["synced_to_graph"]
+    if synced is None:
+        return "graph_sync_disabled"
+    if type(synced) is not bool:
+        return "invalid_graph_sync_status"
+
+    state["final_synced_to_graph"] = synced
+    if synced:
+        state["first_synced_seconds"] = round(elapsed, 3)
+        return "initial_graph_sync_completed"
+    return None
 
 
 def _final_rpc_stats(state):
@@ -218,19 +315,23 @@ def _diagnostic_signals(state, slow_rpc_threshold_seconds):
     if state["graph_change_events"]:
         signals.append("graph_updates_trickled")
     if not signals:
-        signals.append("initial_snapshot_stable")
+        signals.append(
+            "final_snapshot_available"
+            if state["wait_for_initial_sync"]
+            else "initial_snapshot_stable"
+        )
     return signals
 
 
-def _build_summary(
+def _finish_sync_sample(
     state,
     now,
-    start,
     stable_seconds,
     sample_interval_seconds,
     slow_rpc_threshold_seconds,
     reason,
 ):
+    start = state["started_at"]
     elapsed = now - start
     first_channels = state["first_channels"] or 0
     first_nodes = state["first_nodes"] or 0
@@ -239,7 +340,7 @@ def _build_summary(
     last_change_elapsed = max(0.0, state["last_change_at"] - start)
     stable_for = max(0.0, now - state["last_change_at"])
     signals = _diagnostic_signals(state, slow_rpc_threshold_seconds)
-    return {
+    summary = {
         "label": state["label"],
         "elapsed_seconds": round(elapsed, 3),
         "stable_seconds": stable_seconds,
@@ -259,6 +360,10 @@ def _build_summary(
         "final_list_peers_count": state["last_peers"],
         "final_peer_keys": state["last_peer_keys"],
         "final_network_sync_status": state["last_network_sync_status"],
+        "first_synced_seconds": state["first_synced_seconds"],
+        "final_synced_to_graph": state["final_synced_to_graph"],
+        "graph_diagnostics_available": bool(state["samples"]),
+        "peer_diagnostics_available": state["peer_diagnostics_available"],
         "node_version": state["node_version"],
         "node_commit_hash": state["node_commit_hash"],
         "graph_change_events": state["graph_change_events"],
@@ -275,6 +380,9 @@ def _build_summary(
         "samples": state["samples"],
         "reason": reason,
     }
+    state["summary"] = summary
+    state["done"] = True
+    _print_diagnostic_summary(summary)
 
 
 def _print_diagnostic_summary(summary):
@@ -311,22 +419,25 @@ def sample_nodes_graph_sync_until_stable(
     stable_seconds=60,
     max_duration_seconds=7200,
 ):
-    """Poll Fiber nodes until graph counts stabilize, with diagnosis-ready logs.
+    """Poll both graph-stability and initial-sync targets in the same loop.
 
-    Every poll records per-RPC latency, graph deltas, time since the last graph
-    change, peer identity changes, network sync status, and RPC errors. This
-    makes a slow run distinguishable as graph trickle, peer loss, RPC latency,
-    or RPC failure from the CI log alone.
+    A target opting into ``wait_for_initial_sync`` polls node_info and queries
+    graph and peers once when it finishes. Its optional monotonic ``started_at``
+    sets the time origin and deadline for that network.
     """
     start = time.monotonic()
-    deadline = start + max_duration_seconds
     slow_rpc_threshold_seconds = max(1.0, sample_interval_seconds / 2.0)
     states = {}
     for target in targets:
         label = target["label"]
+        wait_for_initial_sync = target.get("wait_for_initial_sync", False)
+        started_at = target.get("started_at", start) if wait_for_initial_sync else start
         states[label] = {
             "client": target["client"],
             "label": label,
+            "wait_for_initial_sync": wait_for_initial_sync,
+            "started_at": started_at,
+            "deadline": started_at + max_duration_seconds,
             "done": False,
             "first_channels": None,
             "first_nodes": None,
@@ -334,10 +445,13 @@ def sample_nodes_graph_sync_until_stable(
             "last_nodes": None,
             "last_peers": 0,
             "last_peer_keys": [],
+            "peer_diagnostics_available": False,
             "last_network_sync_status": "unknown",
+            "first_synced_seconds": None,
+            "final_synced_to_graph": None,
             "node_version": "unknown",
             "node_commit_hash": "unknown",
-            "last_change_at": start,
+            "last_change_at": started_at,
             "last_sample_started_at": None,
             "longest_change_gap": 0.0,
             "graph_change_events": 0,
@@ -361,48 +475,58 @@ def sample_nodes_graph_sync_until_stable(
                 continue
 
             sample_started = time.monotonic()
-            snapshot = _query_sync_snapshot(state["client"])
+            initial_sync = state["wait_for_initial_sync"]
+            reason = None
+            if initial_sync:
+                reason = _poll_initial_graph_sync(state, sample_started)
+                if reason is None:
+                    continue
+                sample_started = time.monotonic()
+
+            snapshot = _query_sync_snapshot(
+                state["client"], include_node_info=not initial_sync
+            )
             sample_finished = time.monotonic()
-            elapsed = sample_finished - start
+            elapsed = sample_finished - state["started_at"]
             poll_gap = (
                 0.0
                 if state["last_sample_started_at"] is None
                 else sample_started - state["last_sample_started_at"]
             )
             state["last_sample_started_at"] = sample_started
-            _update_rpc_stats(state, snapshot)
+            _record_rpc_results(
+                state, elapsed, snapshot["rpc_seconds"], snapshot["errors"]
+            )
 
-            if snapshot["errors"]:
-                error_record = {
-                    "elapsed_seconds": round(elapsed, 3),
-                    "utc": _utc_timestamp(),
-                    "errors": snapshot["errors"],
-                }
-                state["query_failures"].append(error_record)
-                print(
-                    "[{}] QUERY_ERROR elapsed={:.2f}s methods={} rpc={} errors={}".format(
-                        label,
-                        elapsed,
-                        ",".join(snapshot["errors"]),
-                        _format_rpc_seconds(snapshot["rpc_seconds"]),
-                        ";".join(
-                            "{}:{}".format(name, _compact_error(error))
-                            for name, error in snapshot["errors"].items()
-                        ),
-                    )
-                )
-
+            peer_query_succeeded = "list_peers" not in snapshot["errors"]
             core_query_failed = any(
                 name in snapshot["errors"] for name in ("graph_channels", "graph_nodes")
             )
             if core_query_failed:
+                if reason is not None:
+                    if peer_query_succeeded:
+                        state["last_peers"] = snapshot["list_peers_count"]
+                        state["last_peer_keys"] = snapshot["peer_keys"]
+                        state["peer_diagnostics_available"] = True
+                    _finish_sync_sample(
+                        state,
+                        sample_finished,
+                        stable_seconds,
+                        sample_interval_seconds,
+                        slow_rpc_threshold_seconds,
+                        reason,
+                    )
                 continue
 
             channels_count = snapshot["graph_channels_count"]
             nodes_count = snapshot["graph_nodes_count"]
             peers_count = snapshot["list_peers_count"]
             peer_keys = snapshot["peer_keys"]
-            network_sync_status = snapshot["network_sync_status"]
+            network_sync_status = (
+                state["last_network_sync_status"]
+                if initial_sync
+                else snapshot["network_sync_status"]
+            )
             previous_channels = state["last_channels"]
             previous_nodes = state["last_nodes"]
             channels_delta = (
@@ -443,7 +567,7 @@ def sample_nodes_graph_sync_until_stable(
                         ",".join(peer_keys) or "none",
                     )
                 )
-            if peers_count == 0:
+            if peers_count == 0 and (peer_query_succeeded or not initial_sync):
                 state["peer_unavailable_samples"] += 1
             if (
                 state["samples"]
@@ -462,9 +586,11 @@ def sample_nodes_graph_sync_until_stable(
             state["last_nodes"] = nodes_count
             state["last_peers"] = peers_count
             state["last_peer_keys"] = peer_keys
+            state["peer_diagnostics_available"] = peer_query_succeeded
             state["last_network_sync_status"] = network_sync_status
-            state["node_version"] = snapshot["node_version"]
-            state["node_commit_hash"] = snapshot["node_commit_hash"]
+            if not initial_sync:
+                state["node_version"] = snapshot["node_version"]
+                state["node_commit_hash"] = snapshot["node_commit_hash"]
             stable_for = sample_finished - state["last_change_at"]
             sample = {
                 "sequence": len(state["samples"]) + 1,
@@ -522,42 +648,39 @@ def sample_nodes_graph_sync_until_stable(
                     )
                 )
 
-            if stable_for >= stable_seconds:
-                summary = _build_summary(
+            if reason is not None or stable_for >= stable_seconds:
+                _finish_sync_sample(
                     state,
                     sample_finished,
-                    start,
                     stable_seconds,
                     sample_interval_seconds,
                     slow_rpc_threshold_seconds,
-                    "graph_stable",
+                    reason or "graph_stable",
                 )
-                state["summary"] = summary
-                state["done"] = True
-                _print_diagnostic_summary(summary)
+
+        now = time.monotonic()
+        for state in states.values():
+            if (
+                state["done"]
+                or state["wait_for_initial_sync"]
+                or now < state["deadline"]
+            ):
+                continue
+            _finish_sync_sample(
+                state,
+                now,
+                stable_seconds,
+                sample_interval_seconds,
+                slow_rpc_threshold_seconds,
+                "max_duration_reached",
+            )
 
         if all(state["done"] for state in states.values()):
             break
 
-        now = time.monotonic()
-        if now >= deadline:
-            for state in states.values():
-                if state["done"]:
-                    continue
-                summary = _build_summary(
-                    state,
-                    now,
-                    start,
-                    stable_seconds,
-                    sample_interval_seconds,
-                    slow_rpc_threshold_seconds,
-                    "max_duration_reached",
-                )
-                state["summary"] = summary
-                state["done"] = True
-                _print_diagnostic_summary(summary)
-            break
-
+        deadline = min(
+            state["deadline"] for state in states.values() if not state["done"]
+        )
         time.sleep(min(sample_interval_seconds, max(0, deadline - now)))
 
     result = {label: state["summary"] for label, state in states.items()}

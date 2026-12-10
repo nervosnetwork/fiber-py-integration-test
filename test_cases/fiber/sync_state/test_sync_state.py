@@ -1,21 +1,22 @@
-"""Measure mainnet / testnet Fiber graph sync progress until counts stabilize.
+"""Measure graph sync using the completion criterion for each FNN version.
 
-Starts one local mainnet node and one local testnet node, then queries peer,
-graph, and node status RPCs. Each sample logs graph deltas, per-RPC latency,
-peer identity, sync status, and time since the last graph change. Full JSON and
-FNN logs are saved under report/ for CI diagnosis.
+Run stable FNN on mainnet and the selected candidate on testnet. Save
+per-network diagnostic JSON and FNN logs under report/ for CI.
 """
 
 import json
 import logging
 import os
 import shutil
+import subprocess
 import time
 
 from framework.basic import CkbTest
+from framework.fiber_rpc import FiberRPCClient
 from framework.graph_sync_metrics import (
     read_positive_int_env,
     sample_nodes_graph_sync_until_stable,
+    supports_initial_graph_sync,
 )
 from framework.test_fiber import Fiber, FiberConfigPath
 from framework.util import get_project_root
@@ -24,6 +25,7 @@ from framework.util import get_project_root
 SYNC_STATE_RESULTS_FILE = "report/sync_state_results.txt"
 SYNC_STATE_DIAGNOSTICS_FILE = "report/sync_state_diagnostics.json"
 SYNC_STATE_NODE_LOG_DIR = "report/sync_state_node_logs"
+MONITOR_RPC_TIMEOUT_SECONDS = 5
 
 
 LOGGER = logging.getLogger(__name__)
@@ -46,32 +48,54 @@ MAINNET_BOOTNODES = [
 class TestSyncState(CkbTest):
     mainnet_fiber: Fiber
     testnet_fiber: Fiber
+    mainnet_client: FiberRPCClient
+    testnet_client: FiberRPCClient
+    mainnet_started_at: float
+    testnet_started_at: float
+    mainnet_uses_initial_sync: bool
 
     @classmethod
     def setup_class(cls):
         super().setup_class()
 
-        # 1) mainnet node
-        mainnet_start = time.monotonic()
+        # Mainnet always runs the stable release, including candidate CI runs.
+        mainnet_config = FiberConfigPath.SYNC_STATE_MAINNET
+        mainnet_version_output = subprocess.check_output(
+            [
+                os.path.join(get_project_root(), mainnet_config.fiber_bin_path),
+                "--version",
+            ],
+            text=True,
+            timeout=5,
+        )
+        cls.mainnet_uses_initial_sync = supports_initial_graph_sync(
+            mainnet_version_output
+        )
         cls.mainnet_fiber = Fiber.init_by_port(
-            FiberConfigPath.CURRENT_MAINNET,
+            mainnet_config,
             ACCOUNT_PRIVATE_MAINNET,
             "fiber/sync-state-mainnet",
             "8345",
             "8346",
         )
         cls.mainnet_fiber.prepare()
+        cls.mainnet_started_at = time.monotonic()
         cls.mainnet_fiber.start()
+        cls.mainnet_client = FiberRPCClient(
+            cls.mainnet_fiber.get_client().url,
+            try_count=1,
+            timeout=MONITOR_RPC_TIMEOUT_SECONDS,
+        )
         print(
             "[main_net] BOOT rpc_ready={:.3f}s node_log={}".format(
-                time.monotonic() - mainnet_start,
+                time.monotonic() - cls.mainnet_started_at,
                 os.path.join(cls.mainnet_fiber.tmp_path, "node.log"),
             )
         )
         for address in MAINNET_BOOTNODES:
             connect_started = time.monotonic()
             try:
-                cls.mainnet_fiber.get_client().connect_peer({"address": address})
+                cls.mainnet_client.connect_peer({"address": address})
                 print(
                     "[main_net] CONNECT_PEER address={} elapsed={:.3f}s result=ok".format(
                         address,
@@ -89,8 +113,7 @@ class TestSyncState(CkbTest):
                     )
                 )
 
-        # 2) testnet node (bootnodes come from testnet_config_3.yml.j2)
-        testnet_start = time.monotonic()
+        # Testnet uses the CI-selected build and its configured bootnodes.
         cls.testnet_fiber = Fiber.init_by_port(
             FiberConfigPath.CURRENT_TESTNET,
             ACCOUNT_PRIVATE_TESTNET,
@@ -99,16 +122,19 @@ class TestSyncState(CkbTest):
             "8348",
         )
         cls.testnet_fiber.prepare()
+        cls.testnet_started_at = time.monotonic()
         cls.testnet_fiber.start()
+        cls.testnet_client = FiberRPCClient(
+            cls.testnet_fiber.get_client().url,
+            try_count=1,
+            timeout=MONITOR_RPC_TIMEOUT_SECONDS,
+        )
         print(
             "[test_net] BOOT rpc_ready={:.3f}s node_log={}".format(
-                time.monotonic() - testnet_start,
+                time.monotonic() - cls.testnet_started_at,
                 os.path.join(cls.testnet_fiber.tmp_path, "node.log"),
             )
         )
-
-        # Brief settle so first peer handshakes can start.
-        time.sleep(3)
 
     @classmethod
     def teardown_class(cls):
@@ -129,20 +155,25 @@ class TestSyncState(CkbTest):
                 LOGGER.warning("clean %s fiber failed: %s", name, exc)
         super().teardown_class()
 
-    def test_mainnet_and_testnet_graph_sync_until_stable(self):
-        """Poll both networks until graph counts stay flat for the stable window."""
+    def test_graph_sync_state(self):
+        """Measure each network against its own completion condition."""
         sample_seconds = read_positive_int_env("FIBER_SYNC_STATE_SAMPLE_SECONDS", 5)
         stable_seconds = read_positive_int_env("FIBER_SYNC_STATE_STABLE_SECONDS", 60)
         max_duration_seconds = read_positive_int_env(
             "FIBER_SYNC_STATE_MAX_SECONDS",
             7200,
         )
+        wait_for_initial_sync = {
+            "main_net": self.mainnet_uses_initial_sync,
+            "test_net": True,
+        }
         print(
             "[sync_state] CONFIG sample_seconds={} stable_seconds={} "
-            "max_duration_seconds={}".format(
+            "max_duration_seconds={} mainnet_wait_for_initial_sync={}".format(
                 sample_seconds,
                 stable_seconds,
                 max_duration_seconds,
+                self.mainnet_uses_initial_sync,
             )
         )
 
@@ -150,12 +181,16 @@ class TestSyncState(CkbTest):
             summaries = sample_nodes_graph_sync_until_stable(
                 [
                     {
-                        "client": self.mainnet_fiber.get_client(),
-                        "label": "main_net",
+                        "client": self.testnet_client,
+                        "label": "test_net",
+                        "wait_for_initial_sync": wait_for_initial_sync["test_net"],
+                        "started_at": self.testnet_started_at,
                     },
                     {
-                        "client": self.testnet_fiber.get_client(),
-                        "label": "test_net",
+                        "client": self.mainnet_client,
+                        "label": "main_net",
+                        "wait_for_initial_sync": wait_for_initial_sync["main_net"],
+                        "started_at": self.mainnet_started_at,
                     },
                 ],
                 sample_interval_seconds=sample_seconds,
@@ -167,15 +202,23 @@ class TestSyncState(CkbTest):
 
         assert set(summaries.keys()) == {"main_net", "test_net"}
         result_lines = []
+        report_summaries = {}
         # Stable order for Discord / CI parsing.
         for label in ("main_net", "test_net"):
-            summary = summaries[label]
-            assert summary is not None, f"{label} missing summary"
-            assert summary["elapsed_seconds"] > 0
-            assert "final_graph_channels_count" in summary
-            assert "final_graph_nodes_count" in summary
-            assert "final_list_peers_count" in summary
-            assert len(summary["samples"]) >= 1
+            summary = summaries[label].copy()
+            # Keep the report schema used by existing readers.
+            initial_sync = summary.pop("first_synced_seconds")
+            summary.pop("final_synced_to_graph")
+            summary.pop("graph_diagnostics_available")
+            summary.pop("peer_diagnostics_available")
+            if initial_sync is not None:
+                summary["elapsed_seconds"] = initial_sync
+            if wait_for_initial_sync[label]:
+                # This mode only takes a terminal graph snapshot.
+                summary["last_change_elapsed_seconds"] = 0.0
+                summary["stable_for_seconds"] = 0.0
+            report_summaries[label] = summary
+
             rpc_max = max(
                 stats["max_seconds"] for stats in summary["rpc_stats"].values()
             )
@@ -202,7 +245,17 @@ class TestSyncState(CkbTest):
             print(line)
             result_lines.append(line)
 
-        self._write_sync_state_results(result_lines, summaries)
+        self._write_sync_state_results(result_lines, report_summaries)
+        for label, initial_sync_enabled in wait_for_initial_sync.items():
+            if initial_sync_enabled:
+                reason = summaries[label]["reason"]
+                assert (
+                    reason == "initial_graph_sync_completed"
+                ), f"{label} did not report initial graph sync completion ({reason})"
+            else:
+                assert summaries[label][
+                    "samples"
+                ], f"{label} collected no graph samples"
 
     @staticmethod
     def _report_paths(relative_path):
