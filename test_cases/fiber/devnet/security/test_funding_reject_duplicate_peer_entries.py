@@ -180,6 +180,10 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
     extra_fiber_p2p_port = 18402
     fnn_log_level = "debug"
 
+    # Monotonic across test methods so no node reuses a P2P port still in Linux TIME_WAIT
+    # (tentacle 0.7.8 disables SO_REUSEADDR by default on listening sockets).
+    _next_port_offset = 0
+
     victim_proxy: CkbRpcProxy
 
     def setup_method(self, method):
@@ -187,7 +191,6 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
         self.beginNum = hex(self.node.getClient().get_tip_block_number())
         self.fibers = []
         self.new_fibers = []
-        self._port_offset = 0
 
         self.udtContract = UdtContract(XUDT_TX_HASH, 0)
         deploy_hash, deploy_index = self.udtContract.get_deploy_hash_and_index()
@@ -227,8 +230,8 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
         ckb_rpc_url: str,
         extra_config: dict | None = None,
     ) -> Fiber:
-        idx = self._port_offset
-        self._port_offset += 1
+        idx = type(self)._next_port_offset
+        type(self)._next_port_offset += 1
         rpc_port = str(self.extra_fiber_rpc_port + idx)
         p2p_port = str(self.extra_fiber_p2p_port + idx)
         fiber = Fiber.init_by_port(
@@ -255,8 +258,38 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
             timeout=timeout,
         )
 
-    def _restart_fiber(self, fiber: Fiber, timeout: float = 60.0):
-        fiber.force_stop()
+    def _connect_peer_bidirectional(
+        self, initiator: Fiber, acceptor: Fiber, timeout: float = 30.0
+    ):
+        """Connect initiator -> acceptor outbound and wait until both peer tables converge."""
+        initiator.connect_peer(acceptor)
+        initiator_pubkey = initiator.get_pubkey()
+        acceptor_pubkey = acceptor.get_pubkey()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            init_peers = {
+                p.get("pubkey")
+                for p in (
+                    self._single_try_client(initiator).list_peers().get("peers") or []
+                )
+            }
+            acc_peers = {
+                p.get("pubkey")
+                for p in (
+                    self._single_try_client(acceptor).list_peers().get("peers") or []
+                )
+            }
+            if acceptor_pubkey in init_peers and initiator_pubkey in acc_peers:
+                return
+            time.sleep(0.3)
+        raise TimeoutError(
+            f"bidirectional peer connection {initiator.tmp_path} -> {acceptor.tmp_path} "
+            f"did not converge within {timeout}s"
+        )
+
+    def _restart_fiber(self, fiber: Fiber, timeout: float = 120.0):
+        # Graceful stop flushes RocksDB and waits for store/LOCK release before restart.
+        fiber.stop()
         fiber.start(fnn_log_level=self.fnn_log_level, timeout=timeout)
         deadline = time.monotonic() + timeout
         last_err = None
@@ -327,6 +360,55 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
             f"channel {channel_id} (state={expected_state}, flags={expected_flags}, "
             f"only_pending={only_pending}) not found on {fiber.tmp_path}; "
             f"last={last_channels}"
+        )
+
+    def _wait_settled_failed_opening(
+        self,
+        fiber: Fiber,
+        channel_id: str,
+        *,
+        timeout: float = 30.0,
+    ) -> dict:
+        """Wait until ``on_channel_actor_stopped`` has removed ``ChannelActorState``
+        (absent from ``include_closed=True``) and the persisted ``ChannelOpenRecord``
+        is visible in ``only_pending=True`` as ``Closed/FUNDING_ABORTED`` with
+        non-empty ``failure_detail``."""
+        deadline = time.monotonic() + timeout
+        last_actor = None
+        last_pending = None
+        while time.monotonic() < deadline:
+            try:
+                client = self._single_try_client(fiber)
+                actor_channels = (
+                    client.list_channels({"include_closed": True}).get("channels") or []
+                )
+                pending_channels = (
+                    client.list_channels({"only_pending": True}).get("channels") or []
+                )
+            except Exception:
+                time.sleep(0.5)
+                continue
+            last_actor = next(
+                (ch for ch in actor_channels if ch.get("channel_id") == channel_id),
+                None,
+            )
+            last_pending = next(
+                (ch for ch in pending_channels if ch.get("channel_id") == channel_id),
+                None,
+            )
+            if last_actor is None and last_pending is not None:
+                state = last_pending.get("state") or {}
+                if (
+                    state.get("state_name") == "Closed"
+                    and state.get("state_flags") == "FUNDING_ABORTED"
+                    and (last_pending.get("failure_detail") or "")
+                ):
+                    return last_pending
+            time.sleep(0.3)
+        raise TimeoutError(
+            f"channel {channel_id} did not settle to persisted failed opening on "
+            f"{fiber.tmp_path} within {timeout}s; "
+            f"include_closed={last_actor}, only_pending={last_pending}"
         )
 
     def _wait_both_channel_ready(
@@ -445,12 +527,9 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
         forged_tx_hash: str,
     ):
         """Assert both victim and attacker outcomes before any recovery opening."""
-        victim_failed = self._wait_channel_entry(
+        victim_failed = self._wait_settled_failed_opening(
             victim,
             channel_id,
-            only_pending=True,
-            expected_state="Closed",
-            expected_flags="FUNDING_ABORTED",
             timeout=30.0,
         )
         window_requests = self.victim_proxy.recorded_requests(since=proxy_cursor)
@@ -483,12 +562,9 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
             f"{unexpected_advance}"
         )
 
-        attacker_failed = self._wait_channel_entry(
+        attacker_failed = self._wait_settled_failed_opening(
             attacker,
             channel_id,
-            only_pending=True,
-            expected_state="Closed",
-            expected_flags="FUNDING_ABORTED",
             timeout=30.0,
         )
         assert attacker_failed.get("channel_outpoint") is None
@@ -545,8 +621,10 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
             ckb_rpc_url=self.node.rpcUrl,
         )
         peer = P2pPeer(attacker)
-        attacker.connect_peer(victim)
-        victim.connect_peer(healthy_peer)
+        # Initiate outbound from victim so victim's listening P2P port never holds
+        # inbound TIME_WAIT sockets when victim restarts in-place.
+        self._connect_peer_bidirectional(victim, attacker)
+        self._connect_peer_bidirectional(victim, healthy_peer)
 
         failed_channel_ids = []
 
@@ -631,14 +709,11 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
         )
         assert recovery_channel_id not in failed_channel_ids
 
-        self._restart_fiber(victim, timeout=60.0)
+        self._restart_fiber(victim, timeout=120.0)
         for failed_id in failed_channel_ids:
-            persisted = self._wait_channel_entry(
+            persisted = self._wait_settled_failed_opening(
                 victim,
                 failed_id,
-                only_pending=True,
-                expected_state="Closed",
-                expected_flags="FUNDING_ABORTED",
                 timeout=30.0,
             )
             assert persisted.get("channel_outpoint") is None
@@ -700,8 +775,10 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
             ckb_rpc_url=self.node.rpcUrl,
         )
         peer = P2pPeer(attacker)
-        attacker.connect_peer(victim)
-        victim.connect_peer(healthy_peer)
+        # Initiate outbound from victim so victim's listening P2P port never holds
+        # inbound TIME_WAIT sockets when victim restarts in-place.
+        self._connect_peer_bidirectional(victim, attacker)
+        self._connect_peer_bidirectional(victim, healthy_peer)
 
         # 2. 扣留首轮 UDT TxUpdate，复制 inputs[0] 到 inputs[1] 构造单枚不足但双算达标的重复输入并注入。
         peer.intercept(
@@ -781,13 +858,10 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
         )
         assert recovery_channel_id != final_channel_id
 
-        self._restart_fiber(victim, timeout=60.0)
-        persisted = self._wait_channel_entry(
+        self._restart_fiber(victim, timeout=120.0)
+        persisted = self._wait_settled_failed_opening(
             victim,
             final_channel_id,
-            only_pending=True,
-            expected_state="Closed",
-            expected_flags="FUNDING_ABORTED",
             timeout=30.0,
         )
         assert persisted.get("channel_outpoint") is None
@@ -846,8 +920,8 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
             },
         )
         peer = P2pPeer(attacker)
-        victim.connect_peer(attacker)
-        victim.connect_peer(healthy_peer)
+        self._connect_peer_bidirectional(victim, attacker)
+        self._connect_peer_bidirectional(victim, healthy_peer)
 
         # 2. victim 发起 300 CKB 通道，attacker 扣留出站 TxUpdate 并阻断 TxCompleteV2 后接受，
         #    将双边 TxUpdate 的 inputs[1] 替换为 local_in（[local_in, local_in]）注入 victim。
@@ -960,13 +1034,10 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
         )
 
         # 随后重启 victim，确认原失败通道记录仍持久化保留精确 failure_detail。
-        self._restart_fiber(victim, timeout=60.0)
-        persisted = self._wait_channel_entry(
+        self._restart_fiber(victim, timeout=120.0)
+        persisted = self._wait_settled_failed_opening(
             victim,
             final_channel_id,
-            only_pending=True,
-            expected_state="Closed",
-            expected_flags="FUNDING_ABORTED",
             timeout=30.0,
         )
         assert persisted.get("channel_outpoint") is None
@@ -1012,8 +1083,10 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
             ckb_rpc_url=self.node.rpcUrl,
         )
         peer = P2pPeer(attacker)
-        attacker.connect_peer(victim)
-        victim.connect_peer(healthy_peer)
+        # Initiate outbound from victim so victim's listening P2P port never holds
+        # inbound TIME_WAIT sockets when victim restarts in-place.
+        self._connect_peer_bidirectional(victim, attacker)
+        self._connect_peer_bidirectional(victim, healthy_peer)
 
         # 2. 扣留首轮 TxUpdate，追加完全相同的 cell_dep 并补足增量字节手续费后经 P2P 注入。
         peer.intercept(
@@ -1088,13 +1161,10 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
         )
         assert recovery_channel_id != final_channel_id
 
-        self._restart_fiber(victim, timeout=60.0)
-        persisted = self._wait_channel_entry(
+        self._restart_fiber(victim, timeout=120.0)
+        persisted = self._wait_settled_failed_opening(
             victim,
             final_channel_id,
-            only_pending=True,
-            expected_state="Closed",
-            expected_flags="FUNDING_ABORTED",
             timeout=30.0,
         )
         assert persisted.get("channel_outpoint") is None
@@ -1140,8 +1210,10 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
             ckb_rpc_url=self.node.rpcUrl,
         )
         peer = P2pPeer(attacker)
-        attacker.connect_peer(victim)
-        victim.connect_peer(healthy_peer)
+        # Initiate outbound from victim so victim's listening P2P port never holds
+        # inbound TIME_WAIT sockets when victim restarts in-place.
+        self._connect_peer_bidirectional(victim, attacker)
+        self._connect_peer_bidirectional(victim, healthy_peer)
 
         # 2. 扣留首轮 TxUpdate，写入两个相同的真实 devnet 区块头哈希并补足增量费用后注入。
         peer.intercept(
@@ -1218,13 +1290,10 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
         )
         assert recovery_channel_id != final_channel_id
 
-        self._restart_fiber(victim, timeout=60.0)
-        persisted = self._wait_channel_entry(
+        self._restart_fiber(victim, timeout=120.0)
+        persisted = self._wait_settled_failed_opening(
             victim,
             final_channel_id,
-            only_pending=True,
-            expected_state="Closed",
-            expected_flags="FUNDING_ABORTED",
             timeout=30.0,
         )
         assert persisted.get("channel_outpoint") is None
@@ -1272,7 +1341,9 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
             ckb_rpc_url=self.node.rpcUrl,
         )
         peer = P2pPeer(attacker)
-        attacker.connect_peer(victim)
+        # Initiate outbound from victim so victim's listening P2P port never holds
+        # inbound TIME_WAIT sockets when victim restarts in-place.
+        self._connect_peer_bidirectional(victim, attacker)
 
         # 2. 预先阻断入站 TxUpdate/TxCompleteV2/TxAbort 投递并扣留出站 TxUpdate，
         #    追加同 out_point 但 dep_type=code 的 cell_dep 并补足增量费用后注入。
@@ -1377,42 +1448,27 @@ class TestFundingRejectDuplicatePeerEntries(FiberTest):
 
         # 4. 按序收尾：先发 TxAbort 让 victim 退出，再由 attacker 调公开 abandon_channel 清理。
         peer.send_tx_abort(final_channel_id, message="fdup-06-cleanup")
-        self._wait_channel_entry(
+        victim_aborted = self._wait_settled_failed_opening(
             victim,
             final_channel_id,
-            only_pending=True,
-            expected_state="Closed",
-            expected_flags="FUNDING_ABORTED",
             timeout=30.0,
         )
+        assert victim_aborted.get("channel_outpoint") is None
 
         peer.clear_intercept(WILDCARD_CHANNEL_ID)
         attacker.get_client().abandon_channel({"channel_id": final_channel_id})
 
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            active_ids = {
-                ch["channel_id"]
-                for ch in self._single_try_client(attacker).list_channels({})[
-                    "channels"
-                ]
-            }
-            if final_channel_id not in active_ids:
-                break
-            time.sleep(0.3)
-        else:
-            raise TimeoutError(
-                f"channel {final_channel_id} did not leave attacker active channels"
-            )
-
-        attacker_abandoned = self._wait_channel_entry(
+        attacker_abandoned = self._wait_settled_failed_opening(
             attacker,
             final_channel_id,
-            only_pending=True,
-            expected_state="Closed",
-            expected_flags="FUNDING_ABORTED",
             timeout=30.0,
         )
+        assert attacker_abandoned.get("channel_outpoint") is None
+        active_ids = {
+            ch["channel_id"]
+            for ch in self._single_try_client(attacker).list_channels({})["channels"]
+        }
+        assert final_channel_id not in active_ids
         assert "Channel was abandoned" in (
             attacker_abandoned.get("failure_detail") or ""
         ), f"unexpected attacker abandon detail: {attacker_abandoned}"

@@ -18,6 +18,7 @@ on:
       - "scripts/build_attack_fnn.sh"
       - "test_cases/framework/test_attack_legacy_setup.py"
       - "test_cases/framework/test_ckb_rpc_proxy_recording.py"
+      - "test_cases/framework/test_fiber_start_fail_fast.py"
       - "test_cases/framework/test_p2p_message_versions.py"
       - "test_cases/fiber/devnet/security/**"
       - "test_cases/fiber/devnet/compatibility/**"
@@ -203,6 +204,7 @@ jobs:
           ./venv/bin/python -m pytest -o addopts= -q
           test_cases/framework/test_p2p_message_versions.py
           test_cases/framework/test_ckb_rpc_proxy_recording.py
+          test_cases/framework/test_fiber_start_fail_fast.py
 
       - name: Build stock develop and v0.11.0 p2p-tap attack FNN binaries
         env:
