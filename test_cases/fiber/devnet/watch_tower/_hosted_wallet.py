@@ -1,6 +1,7 @@
 """Test-side Hosted LSP wallet and CKB signing through public interfaces."""
 
 from copy import deepcopy
+import http.server
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import select
 import subprocess
 from tempfile import NamedTemporaryFile
 from textwrap import indent
+import threading
 
 import requests
 import yaml
@@ -87,7 +89,7 @@ def prepare_hosted_commitment_contract(test):
     )
 
 
-def rpc(url, method, params=(), token=None):
+def rpc(url, method, params=(), token=None, *, allow_error=False):
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     with requests.Session() as session:
         session.trust_env = False
@@ -99,7 +101,10 @@ def rpc(url, method, params=(), token=None):
         )
         response.raise_for_status()
         result = response.json()
-    assert "error" not in result, (method, result.get("error"))
+    if "error" in result:
+        if allow_error:
+            return result["error"]
+        raise AssertionError((method, result.get("error")))
     return result["result"]
 
 
@@ -130,24 +135,37 @@ def configure_udt_whitelist(fiber, udt, udt_dep):
     path.write_text(config)
 
 
-def start_hosted_public_node(test, private_key, *, udt=None, udt_dep=None):
+def start_hosted_public_node(
+    test,
+    private_key,
+    *,
+    udt=None,
+    udt_dep=None,
+    ckb_rpc_url=None,
+    watchtower_check_interval_seconds=3,
+    p2p_port=None,
+    lsp_token_ttl_secs=None,
+):
     """Start a normal FNN with an operator token for this isolated devnet."""
     wallet_assets = test.hosted_wallet_assets
     index = len(test.new_fibers)
+    resolved_p2p_port = (
+        test.extra_fiber_p2p_port + index if p2p_port is None else p2p_port
+    )
     public_t = Fiber.init_by_port(
         FiberConfigPath.CURRENT_DEV,
         private_key,
         f"fiber/node{3 + index}",
         str(test.extra_fiber_rpc_port + index),
-        str(test.extra_fiber_p2p_port + index),
+        str(resolved_p2p_port),
     )
     test.fibers.append(public_t)
     test.new_fibers.append(public_t)
     public_t.prepare(
         update_config={
-            "ckb_rpc_url": test.node.rpcUrl,
+            "ckb_rpc_url": ckb_rpc_url or test.node.rpcUrl,
             "fiber_auto_accept_channel_ckb_funding_amount": 50_000_000_000,
-            "fiber_watchtower_check_interval_seconds": 3,
+            "fiber_watchtower_check_interval_seconds": watchtower_check_interval_seconds,
         }
     )
     config_path = Path(public_t.fiber_config_path)
@@ -166,7 +184,10 @@ def start_hosted_public_node(test, private_key, *, udt=None, udt_dep=None):
         f"  biscuit_public_key: {BISCUIT_PUBLIC_KEY}\n"
         f"  biscuit_private_key_path: {json.dumps(str(wallet_assets / 'biscuit-private-key'))}\n",
     )
-    config_path.write_text(config + "\nlsp:\n  max_active_tenants: 2\n")
+    lsp_block = "\nlsp:\n  max_active_tenants: 2\n"
+    if lsp_token_ttl_secs is not None:
+        lsp_block += f"  token_ttl_secs: {int(lsp_token_ttl_secs)}\n"
+    config_path.write_text(config + lsp_block)
     if udt is not None:
         configure_udt_whitelist(public_t, udt, udt_dep)
     operator_token = (wallet_assets / "lsp-operator-token").read_text().strip()
@@ -176,21 +197,147 @@ def start_hosted_public_node(test, private_key, *, udt=None, udt_dep=None):
         timeout=10,
         try_count=1,
     )
+    if getattr(test, "cluster_clock", None) is not None:
+        test.cluster_clock.apply_to_env(public_t.extra_env)
     public_t.start(fnn_log_level=test.fnn_log_level, timeout=30)
     return public_t, operator_token
+
+
+class WatchtowerStatusProxy:
+    """Local HTTP JSON-RPC proxy between hosted_wallet and public_t RPC.
+
+    Forwards all RPCs transparently (leaving --ckb-rpc connected directly to
+    CKB), optionally overrides get_watchtower_signing_status responses, and
+    records every submit_watchtower_signature call.
+    """
+
+    def __init__(self, target_url):
+        self.target_url = target_url
+        self._lock = threading.Lock()
+        self._status_override = None
+        self._submit_calls = []
+        self._server = None
+        self._thread = None
+        self.url = None
+
+    def start(self):
+        proxy = self
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                try:
+                    payload = json.loads(body.decode("utf-8"))
+                except Exception:
+                    payload = None
+                method = payload.get("method") if isinstance(payload, dict) else None
+                params = payload.get("params") if isinstance(payload, dict) else None
+                if method == "submit_watchtower_signature":
+                    with proxy._lock:
+                        proxy._submit_calls.append(deepcopy(params))
+
+                headers = {"Content-Type": "application/json"}
+                auth = self.headers.get("Authorization")
+                if auth is not None:
+                    headers["Authorization"] = auth
+                with requests.Session() as session:
+                    session.trust_env = False
+                    resp = session.post(
+                        proxy.target_url, data=body, headers=headers, timeout=15
+                    )
+                out_body = resp.content
+                if method == "get_watchtower_signing_status":
+                    with proxy._lock:
+                        override = proxy._status_override
+                    if override is not None:
+                        decoded = json.loads(out_body.decode("utf-8"))
+                        if (
+                            isinstance(decoded, dict)
+                            and isinstance(decoded.get("result"), dict)
+                            and "status" in decoded["result"]
+                        ):
+                            current = decoded["result"]["status"]
+                            replacement = (
+                                override(deepcopy(current), deepcopy(params))
+                                if callable(override)
+                                else deepcopy(override)
+                            )
+                            if replacement is not None:
+                                decoded["result"]["status"] = replacement
+                                out_body = json.dumps(decoded).encode("utf-8")
+                self.send_response(resp.status_code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out_body)))
+                self.end_headers()
+                self.wfile.write(out_body)
+
+            def log_message(self, format, *args):
+                pass
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = self._server.server_address[1]
+        self.url = f"http://127.0.0.1:{port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self):
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *_exc):
+        self.stop()
+
+    def set_status_override(self, override):
+        """Set a replacement status dict, callable(status, params), or None."""
+        with self._lock:
+            self._status_override = (
+                deepcopy(override) if not callable(override) else override
+            )
+
+    def submit_calls(self):
+        with self._lock:
+            return deepcopy(self._submit_calls)
+
+    def submit_count(self):
+        with self._lock:
+            return len(self._submit_calls)
+
+    def clear_submit_calls(self):
+        with self._lock:
+            self._submit_calls.clear()
 
 
 class HostedWallet:
     """Keep an application-side SDK signer alive across protocol transitions."""
 
-    def __init__(self, public_t, ckb_rpc, operator_token, wallet_assets):
+    def __init__(
+        self,
+        public_t,
+        ckb_rpc,
+        operator_token,
+        wallet_assets,
+        *,
+        rpc_url=None,
+        clock_env=None,
+    ):
         self.public_t = public_t
         self.ckb_rpc = ckb_rpc
-        self.url = public_t.get_client().url
+        self.url = rpc_url or public_t.get_client().url
         self.operator_token = operator_token
         self.binary = wallet_assets / "hosted_wallet"
         self.store = Path(public_t.tmp_path) / "hosted-wallet"
         self.log = self.store / "wallet.log"
+        self.clock_env = dict(clock_env) if clock_env is not None else None
 
     def __enter__(self):
         self.store.mkdir(parents=True, exist_ok=True)
@@ -198,6 +345,17 @@ class HostedWallet:
         with token_file.open("x", encoding="utf-8") as handle:
             os.fchmod(handle.fileno(), 0o600)
             handle.write(self.operator_token)
+        env = None
+        if self.clock_env is not None:
+            env = dict(os.environ)
+            for key, value in self.clock_env.items():
+                if key in ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES"):
+                    existing = env.get(key)
+                    if existing:
+                        if value not in existing.split(":"):
+                            env[key] = f"{value}:{existing}"
+                        continue
+                env[key] = value
         with self.log.open("w", encoding="utf-8") as log:
             self.process = subprocess.Popen(
                 [
@@ -218,6 +376,7 @@ class HostedWallet:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=log,
+                env=env,
                 text=True,
                 bufsize=1,
             )
@@ -242,7 +401,7 @@ class HostedWallet:
         finally:
             self.process.stdout.close()
 
-    def call(self, operation, *, timeout=20, **params):
+    def call(self, operation, *, timeout=20, allow_error=False, **params):
         stdin = self.process.stdin
         stdout = self.process.stdout
         assert self.process.poll() is None, (operation, self.log.read_text()[-4000:])
@@ -253,15 +412,19 @@ class HostedWallet:
         message = stdout.readline()
         assert message, (operation, self.log.read_text()[-4000:])
         reply = json.loads(message)
-        assert "error" not in reply, (operation, reply.get("error"))
+        if "error" in reply:
+            if allow_error:
+                return reply["error"]
+            raise AssertionError((operation, reply.get("error")))
         return reply["result"]
 
-    def tenant_rpc(self, method, params=()):
+    def tenant_rpc(self, method, params=(), *, allow_error=False):
         return rpc(
             self.url,
             method,
             [params] if isinstance(params, dict) else params,
             self.tenant_token,
+            allow_error=allow_error,
         )
 
     def configure_chain(self, test, *, udt=None, udt_dep=None):
@@ -376,15 +539,33 @@ def sign_wallet_funding(test, tx, wallet_key, *, mixed_locks=False):
 
 
 def fund_ckb_claim(
-    test, template_tx, backup_outpoint, backup_capacity, payout_lock, wallet_key, fee
+    test,
+    template_tx,
+    backup_outpoint,
+    backup_capacity,
+    payout_lock,
+    wallet_key,
+    fee,
+    *,
+    input_since="0x0",
 ):
     """Consolidate the exact CKB claim and the tenant's reserve into one output."""
     funded = deepcopy(template_tx)
-    funded["inputs"].append({"previous_output": backup_outpoint, "since": "0x0"})
+    funded["inputs"].append({"previous_output": backup_outpoint, "since": input_since})
     payout = funded["outputs"][-1]
     payout["lock"] = payout_lock
     payout["capacity"] = hex(int(payout["capacity"], 16) + backup_capacity - fee)
     return _sign_claim(test, funded, wallet_key)
+
+
+def fund_ckb_self_funded(template_tx, payout_lock, fee):
+    """Set the payout lock and deduct fee on a single-input CKB settlement template."""
+    funded = deepcopy(template_tx)
+    assert len(funded["inputs"]) == 1, funded["inputs"]
+    payout = funded["outputs"][-1]
+    payout["lock"] = payout_lock
+    payout["capacity"] = hex(int(payout["capacity"], 16) - fee)
+    return funded
 
 
 def fund_udt_claim(

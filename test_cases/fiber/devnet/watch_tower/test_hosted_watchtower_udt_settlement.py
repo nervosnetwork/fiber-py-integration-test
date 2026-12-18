@@ -1,18 +1,12 @@
 """托管通道强关后验证 Simple UDT 的领取和 CKB 出资。"""
 
 import time
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from framework.basic_fiber import COMMIT_LOCK_CODE_HASH
 from framework.helper.channel_settlement import ChannelSettlement
 from framework.helper.fiber_ops import calculate_payment_hash, wait_for_result
 from framework.helper.settlement_witness import CKB
-from framework.util import (
-    ckb_hash_script,
-    get_project_root,
-    to_big_uint128_le_compatible,
-)
+from framework.util import to_big_uint128_le_compatible
 from test_cases.fiber.devnet.watch_tower._hosted_wallet import (
     HostedWallet,
     configure_udt_whitelist,
@@ -36,82 +30,6 @@ class TestHostedWatchtowerUdtSettlement(HostedWatchtowerTestBase):
     fiber2_p2p_port = 27706
     extra_fiber_rpc_port = 27720
     extra_fiber_p2p_port = 27730
-
-    def _deploy_simple_udt(self, ckb, issuer_key, issuer):
-        code = (
-            Path(get_project_root()) / "source/contract/fiber/simple_udt"
-        ).read_bytes()
-        issuer_lock = self._wallet_lock(issuer)
-        source_hash = self.Ckb_cli.wallet_transfer_by_private_key(
-            self.account1_private_key, issuer["address"]["testnet"], 4000, ckb.url
-        )
-        source_cell = self._confirmed_wallet_output(
-            source_hash, issuer_lock, 4000 * CKB
-        )
-        code_capacity = (len(code) + 100) * CKB
-        code_data = "0x" + code.hex()
-        with TemporaryDirectory(prefix="hosted-simple-udt-") as directory:
-            tx_file = str(Path(directory) / "deploy.json")
-            self.Ckb_cli.tx_init(tx_file, ckb.url)
-            self.Ckb_cli.tx_add_input(
-                source_cell["tx_hash"], int(source_cell["index"], 16), tx_file, ckb.url
-            )
-            self.Ckb_cli.tx_add_output(
-                {
-                    "capacity": hex(code_capacity),
-                    "lock": self._wallet_lock(self.fiber2.get_account()),
-                    "type": None,
-                },
-                code_data,
-                tx_file,
-            )
-            self.Ckb_cli.tx_add_output(
-                {
-                    "capacity": hex(4000 * CKB - code_capacity - 6000),
-                    "lock": issuer_lock,
-                    "type": None,
-                },
-                "0x",
-                tx_file,
-            )
-            (signature,) = self.Ckb_cli.tx_sign_inputs(issuer_key, tx_file, ckb.url)
-            assert signature["lock-arg"] == issuer_lock["args"]
-            self.Ckb_cli.tx_add_signature(
-                signature["lock-arg"], signature["signature"], tx_file, ckb.url
-            )
-            tx_hash = self.Ckb_cli.tx_send(tx_file, ckb.url).strip()
-        self.Miner.miner_until_tx_committed(self.node, tx_hash)
-        cell = ckb.get_live_cell("0x0", tx_hash)
-        assert cell["status"] == "live"
-        assert cell["cell"]["data"]["content"] == code_data
-        script = {
-            "code_hash": cell["cell"]["data"]["hash"],
-            "hash_type": "data2",
-            "args": ckb_hash_script(issuer["lock_arg"]),
-        }
-        return script, {
-            "out_point": {"tx_hash": tx_hash, "index": "0x0"},
-            "dep_type": "code",
-        }
-
-    def _mint_simple_udt(self, ckb, code, asset, issuer_key, recipient_lock, amount):
-        data = to_big_uint128_le_compatible(amount)
-        tx_hash = self.Contract.invoke_ckb_contract(
-            issuer_key,
-            code["tx_hash"],
-            int(code["index"], 16),
-            asset["args"],
-            hash_type=asset["hash_type"],
-            data=data,
-            fee=2000,
-            api_url=ckb.url,
-            output_lock_arg=recipient_lock["args"],
-            skip_type_cells=True,
-        )
-        tx = self.Miner.miner_until_tx_committed(self.node, tx_hash)["transaction"]
-        assert tx["outputs"][0]["type"] == asset
-        assert tx["outputs"][0]["lock"] == recipient_lock
-        assert tx["outputs_data"][0] == data
 
     # TEST-MAP: LSP-WATCHTOWER-06
     def test_hosted_wallet_funds_small_udt_tlc_claim(self):
