@@ -16,6 +16,7 @@ import toml
 
 from framework.basic_fiber import FiberTest
 from framework.ckb_rpc_proxy import CkbRpcProxy
+from framework.config import DEFAULT_MIN_DEPOSIT_CKB
 
 SHANNONS_PER_CKB = 100_000_000
 
@@ -248,6 +249,17 @@ class TestWatchtowerFeeRateAndCpfpSweeper(FiberTest):
         )
         self.wait_payment_state(self.fiber1, payment["payment_hash"], "Success")
 
+        fiber2_settle_channel = [
+            ch
+            for ch in self.fiber2.get_client().list_channels(
+                {"pubkey": self.fiber1.get_pubkey()}
+            )["channels"]
+            if ch["channel_id"] == channel_id_settle
+        ]
+        assert len(fiber2_settle_channel) == 1
+        fiber2_local_before_settle = _hex_int(fiber2_settle_channel[0]["local_balance"])
+        assert fiber2_local_before_settle == 550 * SHANNONS_PER_CKB
+
         self.fiber1.get_client().shutdown_channel(
             {"channel_id": channel_id_settle, "force": True}
         )
@@ -255,6 +267,8 @@ class TestWatchtowerFeeRateAndCpfpSweeper(FiberTest):
         self.Miner.miner_until_tx_committed(self.node, commit_tx_settle)
         for _ in range(3):
             self.Miner.miner_with_version(self.node, "0x0")
+
+        fiber2_chain_before_settle = self.get_fiber_balance(self.fiber2)["chain"]["ckb"]
 
         # 停止 fiber1，推进 epoch 使 fiber2 侧 Watchtower 触发正常结算并停矿观察费率。
         self.fiber1.stop()
@@ -272,6 +286,62 @@ class TestWatchtowerFeeRateAndCpfpSweeper(FiberTest):
                 f"(fee={settle_fee}, size={settle_size})"
             )
             self.Miner.miner_until_tx_committed(self.node, settlement_tx)
+
+            # 独立核对正常结算交易花费该承诺输出、资金精确到账 fiber2 地址且链上余额一致。
+            assert any(
+                op_tx == commit_tx_settle
+                for op_tx, _ in self._tx_input_outpoints(settlement_tx)
+            ), f"settlement_tx {settlement_tx} did not spend commit_tx {commit_tx_settle}"
+            settle_msg = self.get_tx_message(settlement_tx)
+            fiber2_lock_arg = self.fiber2.get_account()["lock_arg"]
+            fiber2_outputs = [
+                cell
+                for cell in settle_msg["output_cells"]
+                if cell["args"] == fiber2_lock_arg
+            ]
+            assert fiber2_outputs, (
+                f"expected settlement output locked to fiber2 ({fiber2_lock_arg}), "
+                f"got {settle_msg['output_cells']}"
+            )
+            fiber2_inputs = [
+                cell
+                for cell in settle_msg["input_cells"]
+                if cell["args"] == fiber2_lock_arg
+            ]
+            fiber2_net_received = sum(
+                cell["capacity"] for cell in fiber2_outputs
+            ) - sum(cell["capacity"] for cell in fiber2_inputs)
+            commit_in_cap = settle_msg["input_cells"][0]["capacity"]
+            remaining_commit_cap = (
+                settle_msg["output_cells"][0]["capacity"]
+                if settle_msg["output_cells"][0]["args"] != fiber2_lock_arg
+                else 0
+            )
+            unlocked_cap = commit_in_cap - remaining_commit_cap
+            assert fiber2_net_received == unlocked_cap - settle_fee, (
+                f"fiber2 net settlement {fiber2_net_received} != unlocked {unlocked_cap} "
+                f"- fee {settle_fee}"
+            )
+            assert (
+                fiber2_local_before_settle
+                <= unlocked_cap
+                <= fiber2_local_before_settle + DEFAULT_MIN_DEPOSIT_CKB
+            ), (
+                f"unexpected unlocked settlement capacity {unlocked_cap}, "
+                f"expected in [{fiber2_local_before_settle}, "
+                f"{fiber2_local_before_settle + DEFAULT_MIN_DEPOSIT_CKB}]"
+            )
+            fiber2_chain_after_settle = self.get_fiber_balance(self.fiber2)["chain"][
+                "ckb"
+            ]
+            assert (
+                fiber2_chain_after_settle - fiber2_chain_before_settle
+                == fiber2_net_received
+            ), (
+                f"fiber2 on-chain balance delta "
+                f"{fiber2_chain_after_settle - fiber2_chain_before_settle} "
+                f"!= settlement net received {fiber2_net_received}"
+            )
         finally:
             self.node.start_miner()
 
@@ -599,31 +669,68 @@ class TestWatchtowerFeeRateAndCpfpSweeper(FiberTest):
                 metrics_2["child_fee"] >= child_1_mrf
             ), f"child_2 fee {metrics_2['child_fee']} < child_1 min_replace_fee {child_1_mrf}"
 
-            # 4. 等待触及 max_fee_rate=4000 后停止替换（连续两个间隔不再出现新子交易）。
+            # 4. 等待触及 max_fee_rate=4000 上限并确认此后至少两个完整 bump 间隔不再产生替换交易。
+            bump_interval = 3
+            cap_rate = 4000
+            stable_window = bump_interval * 2 + 1
             latest_child = child_2
-            deadline = time.monotonic() + 30
+            final_metrics = metrics_2
+            reached_cap = False
+            stabilized = False
             stable_since = time.monotonic()
+            deadline = time.monotonic() + 45
             while time.monotonic() < deadline:
                 cur_entries = self._pool_entries()
                 assert funding_tx in cur_entries
                 other_hashes = [h for h in cur_entries if h != funding_tx]
                 assert len(other_hashes) == 1, f"unexpected pool state: {cur_entries}"
                 cur_child = other_hashes[0]
-                self._assert_cpfp_child_invariants(
-                    funding_tx, cur_child, cur_entries, max_fee_rate=4000
+                final_metrics = self._assert_cpfp_child_invariants(
+                    funding_tx, cur_child, cur_entries, max_fee_rate=cap_rate
                 )
                 if cur_child != latest_child:
                     latest_child = cur_child
                     stable_since = time.monotonic()
-                elif time.monotonic() - stable_since >= 7:
+
+                # 当当前包费率已达到上限，或按 CKB min_replace_fee 再提一次费就会越过上限时，
+                # 即可判定已贴近 sweeper_max_fee_rate 上限。
+                cur_child_info = self.node.getClient().get_transaction(latest_child)
+                cur_mrf = (
+                    _hex_int(cur_child_info["min_replace_fee"])
+                    if cur_child_info and cur_child_info.get("min_replace_fee")
+                    else None
+                )
+                next_rbf_exceeds_cap = (
+                    cur_mrf is not None
+                    and math.ceil(
+                        (final_metrics["parent_fee"] + cur_mrf)
+                        * 1000
+                        / (final_metrics["parent_size"] + final_metrics["child_size"])
+                    )
+                    > cap_rate
+                )
+                reached_cap = (
+                    final_metrics["pkg_rate"] >= cap_rate or next_rbf_exceeds_cap
+                )
+                if reached_cap and time.monotonic() - stable_since >= stable_window:
+                    stabilized = True
                     break
                 time.sleep(0.5)
 
-            # 确认稳定后不再越过上限产生新替换，并复矿上链。
+            assert reached_cap, (
+                f"CPFP child RBF did not approach max_fee_rate={cap_rate} within 45s; "
+                f"latest_child={latest_child}, metrics={final_metrics}"
+            )
+            assert stabilized, (
+                f"CPFP child {latest_child} did not remain unchanged for {stable_window}s "
+                f"after approaching max_fee_rate={cap_rate}; metrics={final_metrics}"
+            )
+
+            # 确认稳定后复矿上链。
             final_entries = self._pool_entries()
             assert set(final_entries) == {funding_tx, latest_child}
             self._assert_cpfp_child_invariants(
-                funding_tx, latest_child, final_entries, max_fee_rate=4000
+                funding_tx, latest_child, final_entries, max_fee_rate=cap_rate
             )
             self.Miner.miner_until_tx_committed(self.node, funding_tx)
             self.Miner.miner_until_tx_committed(self.node, latest_child)
