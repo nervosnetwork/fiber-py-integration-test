@@ -51,6 +51,9 @@ class CkbRpcProxy:
         self._forwarded_total = 0
         self._notify_method = None
         self._notify_event = threading.Event()
+        self._blocked_method_event = threading.Event()
+        self._drop_response_method = None
+        self._dropped_response_event = threading.Event()
         self._auto_block_method = None
         self._auto_blocked = False
         self._lock = threading.Lock()
@@ -85,12 +88,36 @@ class CkbRpcProxy:
         """Block one JSON-RPC method with a specific JSON-RPC error."""
         with self._lock:
             self._method_errors[method] = (code, message)
+            self._blocked_method_event.clear()
         logger.info(
             "CKB RPC proxy blocking method '%s' with error %s: %s",
             method,
             code,
             message,
         )
+
+    def wait_for_blocked_method(self, timeout: float = 30) -> bool:
+        """Block until any method-error interception is triggered."""
+        return self._blocked_method_event.wait(timeout=timeout)
+
+    def drop_response_after_forward_once(self, method_name: str):
+        """Forward the next *method_name* request to CKB, then RST before replying.
+
+        Simulates an ambiguous transport failure where CKB has already processed
+        and accepted the request (e.g. ``send_transaction``) before the client
+        loses the connection.
+        """
+        with self._lock:
+            self._drop_response_method = method_name
+            self._dropped_response_event.clear()
+        logger.info(
+            "CKB RPC proxy will drop response after forwarding next '%s'",
+            method_name,
+        )
+
+    def wait_for_dropped_response(self, timeout: float = 30) -> bool:
+        """Block until the one-shot post-forward response drop has fired."""
+        return self._dropped_response_event.wait(timeout=timeout)
 
     def unblock_methods(self):
         """Clear method-level blocking; resume forwarding all methods."""
@@ -223,6 +250,7 @@ class CkbRpcProxy:
                     method_error = proxy_ref._method_errors.get(method)
                     if method_error is not None:
                         code, message = method_error
+                        proxy_ref._blocked_method_event.set()
                         logger.info(
                             "CKB RPC proxy BLOCKING method '%s' with error %s: %s",
                             method,
@@ -270,6 +298,16 @@ class CkbRpcProxy:
 
                 logger.info("CKB RPC proxy forwarding #%d: %s", _cnt, method or "?")
 
+                # --- One-shot drop-response-after-forward check ---
+                drop_after_forward = False
+                with proxy_ref._lock:
+                    if (
+                        proxy_ref._drop_response_method
+                        and method == proxy_ref._drop_response_method
+                    ):
+                        proxy_ref._drop_response_method = None
+                        drop_after_forward = True
+
                 # --- Forward to upstream CKB RPC ---
                 try:
                     req = urllib.request.Request(
@@ -279,6 +317,14 @@ class CkbRpcProxy:
                     )
                     with urllib.request.urlopen(req, timeout=30) as resp:
                         resp_body = resp.read()
+                        if drop_after_forward:
+                            logger.info(
+                                "CKB RPC proxy DROPPING response after forwarding '%s'",
+                                method,
+                            )
+                            proxy_ref._dropped_response_event.set()
+                            self._send_rst(self.connection)
+                            return
                         self.send_response(resp.status)
                         self.send_header("Content-Type", "application/json")
                         self.end_headers()

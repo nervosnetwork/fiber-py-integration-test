@@ -171,6 +171,21 @@ ckb:
   {% if ckb_tx_tracing_polling_interval_ms is defined %}
   tx_tracing_polling_interval_ms: {{ ckb_tx_tracing_polling_interval_ms }}
   {% endif %}
+  {% if ckb_watchtower_fee_rate is defined %}
+  watchtower_fee_rate: {{ ckb_watchtower_fee_rate }}
+  {% endif %}
+  {% if ckb_sweeper_enabled is defined %}
+  sweeper_enabled: {% if ckb_sweeper_enabled %}true{% else %}false{% endif %}
+  {% endif %}
+  {% if ckb_sweeper_fee_bump_percent is defined %}
+  sweeper_fee_bump_percent: {{ ckb_sweeper_fee_bump_percent }}
+  {% endif %}
+  {% if ckb_sweeper_bump_interval_seconds is defined %}
+  sweeper_bump_interval_seconds: {{ ckb_sweeper_bump_interval_seconds }}
+  {% endif %}
+  {% if ckb_sweeper_max_fee_rate is defined %}
+  sweeper_max_fee_rate: {{ ckb_sweeper_max_fee_rate }}
+  {% endif %}
   {% if ckb_udt_whitelist is defined %}
   udt_whitelist:
     - name: XUDT
