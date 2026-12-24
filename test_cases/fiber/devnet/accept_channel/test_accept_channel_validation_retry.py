@@ -322,7 +322,7 @@ class TestAcceptChannelValidationRetry(SharedFiberTest):
         payment_hash = invoice["invoice"]["data"]["payment_hash"]
         payment = sender.send_payment({"invoice": invoice["invoice_address"]})
         assert payment["payment_hash"] == payment_hash
-        self.wait_payment_state(self.fiber1, payment_hash, "Success")
+        self.wait_payment_state(self.fiber1, payment_hash, "Success", timeout=60)
         assert receiver.get_invoice({"payment_hash": payment_hash})["status"] == "Paid"
 
         sender_ch_after = _get_channel_by_id(sender, receiver_pubkey, channel_id)
@@ -451,7 +451,7 @@ class TestAcceptChannelValidationRetry(SharedFiberTest):
         payment_hash = invoice["invoice"]["data"]["payment_hash"]
         payment = sender.send_payment({"invoice": invoice["invoice_address"]})
         assert payment["payment_hash"] == payment_hash
-        self.wait_payment_state(self.fiber1, payment_hash, "Success")
+        self.wait_payment_state(self.fiber1, payment_hash, "Success", timeout=60)
         assert receiver.get_invoice({"payment_hash": payment_hash})["status"] == "Paid"
 
         sender_ch_after = _get_channel_by_id(sender, receiver_pubkey, channel_id)
@@ -638,14 +638,18 @@ class TestAcceptChannelValidationRetryRestart(FiberTest):
             == []
         )
 
-        sender_total_before = sum(
-            int(ch["local_balance"], 16)
-            for ch in sender.list_channels({"pubkey": receiver_pubkey})["channels"]
-        )
-        receiver_total_before = sum(
-            int(ch["local_balance"], 16)
-            for ch in receiver.list_channels({"pubkey": sender_pubkey})["channels"]
-        )
+        sender_ch_a_before = _get_channel_by_id(sender, receiver_pubkey, channel_id_a)
+        receiver_ch_a_before = _get_channel_by_id(receiver, sender_pubkey, channel_id_a)
+        sender_ch_b_before = _get_channel_by_id(sender, receiver_pubkey, channel_id_b)
+        receiver_ch_b_before = _get_channel_by_id(receiver, sender_pubkey, channel_id_b)
+        sender_a_bal_before = int(sender_ch_a_before["local_balance"], 16)
+        receiver_a_bal_before = int(receiver_ch_a_before["local_balance"], 16)
+        sender_b_bal_before = int(sender_ch_b_before["local_balance"], 16)
+        receiver_b_bal_before = int(receiver_ch_b_before["local_balance"], 16)
+
+        channel_a_outpoint = sender_ch_a_before["channel_outpoint"]
+        assert channel_a_outpoint, f"通道 {channel_id_a} 缺少 channel_outpoint"
+
         pay_amount = 5 * CKB
         invoice = receiver.new_invoice(
             {
@@ -659,18 +663,41 @@ class TestAcceptChannelValidationRetryRestart(FiberTest):
             }
         )
         payment_hash = invoice["invoice"]["data"]["payment_hash"]
-        payment = sender.send_payment({"invoice": invoice["invoice_address"]})
+        router = sender.build_router(
+            {
+                "amount": hex(pay_amount),
+                "hops_info": [
+                    {
+                        "pubkey": receiver_pubkey,
+                        "channel_outpoint": channel_a_outpoint,
+                    }
+                ],
+            }
+        )
+        assert len(router["router_hops"]) == 1
+        payment = sender.send_payment_with_router(
+            {
+                "router": router["router_hops"],
+                "invoice": invoice["invoice_address"],
+            }
+        )
         assert payment["payment_hash"] == payment_hash
-        self.wait_payment_state(self.fiber1, payment_hash, "Success")
+        self.wait_payment_state(self.fiber1, payment_hash, "Success", timeout=60)
         assert receiver.get_invoice({"payment_hash": payment_hash})["status"] == "Paid"
 
-        sender_total_after = sum(
-            int(ch["local_balance"], 16)
-            for ch in sender.list_channels({"pubkey": receiver_pubkey})["channels"]
+        sender_ch_a_after = _get_channel_by_id(sender, receiver_pubkey, channel_id_a)
+        receiver_ch_a_after = _get_channel_by_id(receiver, sender_pubkey, channel_id_a)
+        sender_ch_b_after = _get_channel_by_id(sender, receiver_pubkey, channel_id_b)
+        receiver_ch_b_after = _get_channel_by_id(receiver, sender_pubkey, channel_id_b)
+        assert (
+            sender_a_bal_before - int(sender_ch_a_after["local_balance"], 16)
+            == pay_amount
         )
-        receiver_total_after = sum(
-            int(ch["local_balance"], 16)
-            for ch in receiver.list_channels({"pubkey": sender_pubkey})["channels"]
+        assert (
+            int(receiver_ch_a_after["local_balance"], 16) - receiver_a_bal_before
+            == pay_amount
         )
-        assert sender_total_before - sender_total_after == pay_amount
-        assert receiver_total_after - receiver_total_before == pay_amount
+        assert sender_ch_a_after["pending_tlcs"] == []
+        assert receiver_ch_a_after["pending_tlcs"] == []
+        assert int(sender_ch_b_after["local_balance"], 16) == sender_b_bal_before
+        assert int(receiver_ch_b_after["local_balance"], 16) == receiver_b_bal_before
