@@ -16,36 +16,8 @@ from test_cases.fiber.devnet.watch_tower._hosted_wallet import (
 )
 from test_cases.fiber.devnet.watch_tower._hosted_watchtower import (
     HostedWatchtowerTestBase,
+    plain_ckb_cells,
 )
-
-
-def plain_ckb_cells(ckb, lock):
-    def indexer_at_tip():
-        tip = ckb.get_indexer_tip()
-        return tip is not None and tip["block_hash"] == ckb.get_tip_header()["hash"]
-
-    wait_for_result("CKB 索引器追平链尖", indexer_at_tip)
-    cells, cursor = [], None
-    while True:
-        page = ckb.get_cells(
-            {
-                "script": lock,
-                "script_type": "lock",
-                "script_search_mode": "exact",
-                "with_data": True,
-            },
-            "asc",
-            "0x64",
-            cursor,
-        )
-        cells.extend(
-            cell
-            for cell in page["objects"]
-            if cell["output"]["type"] is None and cell["output_data"] == "0x"
-        )
-        if len(page["objects"]) < 100:
-            return cells
-        cursor = page["last_cursor"]
 
 
 class TestHostedWatchtowerLateFunding(HostedWatchtowerTestBase):

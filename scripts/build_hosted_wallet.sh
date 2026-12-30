@@ -30,6 +30,7 @@ if ! cmp -s "$fiber_source/Cargo.lock" "$project/fiber.Cargo.lock"; then
 fi
 copy_if_changed "$fixture/hosted_wallet.Cargo.toml" "$project/Cargo.toml"
 copy_if_changed "$fixture/hosted_wallet.rs" "$project/hosted_wallet.rs"
+copy_if_changed "$fixture/watchtower_tx_fixture.rs" "$project/watchtower_tx_fixture.rs"
 
 install -m 600 "$fiber_source/tests/nodes/biscuit-test-private-key" "$output/biscuit-private-key"
 (
@@ -46,3 +47,4 @@ install -m 600 "$fiber_source/tests/nodes/biscuit-test-private-key" "$output/bis
 cd "$fiber_source"
 cargo build --release --manifest-path "$project/Cargo.toml" --target-dir "$target"
 cp "$target/release/hosted_wallet" "$output/hosted_wallet"
+cp "$target/release/watchtower_tx_fixture" "$output/watchtower_tx_fixture"
