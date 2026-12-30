@@ -3,18 +3,21 @@ set -euo pipefail
 
 # Keep the honest node and the instrumented peer on one protocol baseline.
 # Pin the stock release; workflow_dispatch may override either ref.
+# One attack build: p2p-tap-v0.11.0-merged.
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+if [[ "$#" -ne 0 ]]; then
+    echo "Unknown argument: $1" >&2
+    exit 2
+fi
+
 STOCK_FIBER_REPOSITORY="${STOCK_FIBER_REPOSITORY:-https://github.com/nervosnetwork/fiber.git}"
-STOCK_FIBER_REF="${STOCK_FIBER_REF:-v0.10.0}"
 ATTACK_FIBER_REPOSITORY="${ATTACK_FIBER_REPOSITORY:-https://github.com/gpBlockchain/fiber.git}"
-ATTACK_FIBER_REF="${ATTACK_FIBER_REF:-p2p-tap-v0.10.0-rc3}"
-# Destination may be overridden so one workflow can build both the legacy
-# attacker (download/fiber/attack/fnn) and the full-payment-hash attacker
-# (download/fiber/attack-full-payment-hash/fnn) from different ref pairs.
-ATTACK_DESTINATION="${ATTACK_DESTINATION:-$ROOT_DIR/download/fiber/attack/fnn}"
-FIBER_BUILD_DIR="${FIBER_BUILD_DIR:-$ROOT_DIR/.build/fiber-attack-fnn}"
+STOCK_FIBER_REF="${STOCK_FIBER_REF:-v0.11.0-rc3}"
+ATTACK_FIBER_REF="${ATTACK_FIBER_REF:-p2p-tap-v0.11.0-merged}"
+ATTACK_DESTINATION="${ATTACK_DESTINATION:-$ROOT_DIR/download/fiber/attack-full-payment-hash/fnn}"
 PROVENANCE_FILE="${PROVENANCE_FILE:-$ROOT_DIR/download/fiber/provenance.env}"
+FIBER_BUILD_DIR="${FIBER_BUILD_DIR:-$ROOT_DIR/.build/fiber-attack-fnn}"
 
 sha256_file() {
     if command -v sha256sum >/dev/null 2>&1; then

@@ -2,7 +2,7 @@ name: Fiber attack FNN regressions
 
 on:
   pull_request:
-    branches: [main, v0.10.0]
+    branches: [main, v0.10.0, v0.11.0]
     paths:
       - ".github/workflows/fiber-attack-fnn.yml"
       - "download_btc.py"
@@ -10,11 +10,16 @@ on:
       - "framework/attack_fnn.py"
       - "framework/basic_fiber.py"
       - "framework/basic_p2p.py"
+      - "framework/ckb_rpc_proxy.py"
       - "framework/fiber_rpc.py"
       - "framework/p2p_peer.py"
       - "framework/test_fiber.py"
+      - "pytest.ini"
       - "scripts/build_attack_fnn.sh"
       - "test_cases/framework/test_attack_legacy_setup.py"
+      - "test_cases/framework/test_ckb_rpc_proxy_recording.py"
+      - "test_cases/framework/test_fiber_start_fail_fast.py"
+      - "test_cases/framework/test_p2p_message_versions.py"
       - "test_cases/fiber/devnet/security/**"
       - "test_cases/fiber/devnet/compatibility/**"
   workflow_dispatch:
@@ -27,7 +32,7 @@ on:
       stock_fiber_ref:
         description: Branch or tag used to build the unmodified FNN
         required: true
-        default: v0.10.0
+        default: v0.11.0-rc3
         type: string
       attack_fiber_repository:
         description: Repository containing the debug attack RPCs
@@ -35,9 +40,9 @@ on:
         default: https://github.com/gpBlockchain/fiber.git
         type: string
       attack_fiber_ref:
-        description: Full-payment-hash branch containing the debug attack RPCs
+        description: Merged p2p-tap branch containing the debug attack RPCs
         required: true
-        default: p2p-tap-full-payment-hash-v0.10.0-rc3
+        default: p2p-tap-v0.11.0-merged
         type: string
 
 permissions:
@@ -49,9 +54,9 @@ concurrency:
 
 env:
   STOCK_FIBER_REPOSITORY: ${{ inputs.stock_fiber_repository || 'https://github.com/nervosnetwork/fiber.git' }}
-  STOCK_FIBER_REF: ${{ inputs.stock_fiber_ref || 'v0.10.0' }}
+  STOCK_FIBER_REF: ${{ inputs.stock_fiber_ref || 'v0.11.0-rc3' }}
   ATTACK_FIBER_REPOSITORY: ${{ inputs.attack_fiber_repository || 'https://github.com/gpBlockchain/fiber.git' }}
-  ATTACK_FIBER_REF: ${{ inputs.attack_fiber_ref || 'p2p-tap-full-payment-hash-v0.10.0-rc3' }}
+  ATTACK_FIBER_REF: ${{ inputs.attack_fiber_ref || 'p2p-tap-v0.11.0-merged' }}
 
 jobs:
   attack-fnn-regressions:
@@ -76,7 +81,7 @@ jobs:
           ./venv/bin/python -m download_fiber
           ./venv/bin/python -m download_btc
           ./venv/bin/python -m download_lnd
-          install -m 0755 download/0.202.0/ckb-cli source/ckb-cli
+          install -m 0755 download/0.210.0/ckb-cli source/ckb-cli
 
       - name: Check attack harness compatibility
         run: >-
@@ -84,6 +89,8 @@ jobs:
           test_cases/framework/test_attack_legacy_setup.py
           test_cases/framework/test_p2p_message_versions.py
           test_cases/framework/test_attack_commitment_snapshot.py
+          test_cases/framework/test_ckb_rpc_proxy_recording.py
+          test_cases/framework/test_fiber_start_fail_fast.py
 
       - name: Build stock and full-payment-hash attack FNN binaries
         env:
@@ -106,6 +113,8 @@ jobs:
           grep -aFq set_fiber_message_intercept download/fiber/attack-full-payment-hash/fnn
           grep -aFq send_raw_channel_message download/fiber/attack-full-payment-hash/fnn
           grep -aFq list_commitment_transactions download/fiber/attack-full-payment-hash/fnn
+          grep -aFq tx_update download/fiber/attack-full-payment-hash/fnn
+          grep -aFq abort_message download/fiber/attack-full-payment-hash/fnn
 
           cat download/fiber/provenance.env
 

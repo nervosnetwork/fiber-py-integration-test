@@ -2,13 +2,13 @@ set -ex
 
 # Build the selected Fiber release into the shared CI runtime path.
 # GitBranch may override the default tag for targeted regression runs.
-DEFAULT_FIBER_BRANCH="v0.11.0-rc2"
+DEFAULT_FIBER_BRANCH="v0.11.0-rc3"
 DEFAULT_FIBER_URL="https://github.com/nervosnetwork/fiber.git"
 
 GitFIBERBranch="${GitBranch:-$DEFAULT_FIBER_BRANCH}"
 GitFIBERUrl="${GitUrl:-$DEFAULT_FIBER_URL}"
 
-cp download/0.202.0/ckb-cli ./source/ckb-cli
+cp download/0.210.0/ckb-cli ./source/ckb-cli
 git clone -b $GitFIBERBranch $GitFIBERUrl
 cd fiber
 cargo build

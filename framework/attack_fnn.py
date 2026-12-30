@@ -27,7 +27,7 @@ TRAMPOLINE_INNER_SHA256_ENV = {TRAMPOLINE_INNER_HASH_ALGORITHM_ENV: "sha256"}
 
 
 def requires_attack_fnn(test_item):
-    """Select attack-FNN CI tests and skip when the full-hash build is absent."""
+    """Select attack-FNN CI tests and skip when the attack build is absent."""
     test_item = pytest.mark.requires_attack_fnn(test_item)
     return pytest.mark.skipif(
         not (
