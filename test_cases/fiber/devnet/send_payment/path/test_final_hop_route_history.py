@@ -10,7 +10,6 @@ from framework.helper.channel_upgrade import migrate_stopped_store
 from framework.test_fiber import FiberConfigPath
 from framework.util import ckb_hash
 
-
 V0101_VERSION = (0, 10, 1, 1, 0)
 V0110_RC3_VERSION = (0, 11, 0, 0, 3)
 
